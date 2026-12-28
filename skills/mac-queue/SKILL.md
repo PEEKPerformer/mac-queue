@@ -5,6 +5,8 @@ description: Run heavy or long commands on this Mac through a local job queue (m
 
 # mac-queue
 
+Other Claude sessions work on this Mac at the same time. You cannot see them and they cannot see you, so a heavy command started directly can crash the Mac without anyone meaning to. The queue is how sessions know about each other. Before heavy work, `macq queue` shows what the others are running.
+
 `macq` is on the PATH while this plugin is enabled. Every Claude session on the Mac shares one CPU and memory budget; the first line of `macq queue` shows it.
 
 ```

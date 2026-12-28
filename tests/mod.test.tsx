@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { whyQueue } from '../hooks/heavy'
+import { findHeavy } from '../hooks/heavy'
 
 const roomy = async () => false
 const tight = async () => true
@@ -13,17 +13,17 @@ const QUEUED = [
 ]
 const FREE = [
   'grep -r whisper .', "ssh home 'whisper a.wav'", 'xcodebuild -version', 'echo xcodebuild', 'git log', 'whisper --help',
-  "macq submit -p build -- 'xcodebuild build'", 'tools/heavy run -p build -- xcodebuild build', 'MACQ_SKIP=1 xcodebuild build',
+  "macq submit -p build -- 'xcodebuild build'", 'tools/heavy run -p build -- xcodebuild build',
   "cat > x.sh <<'EOF'\nxcodebuild build\nEOF", 'swift --version', 'ffmpeg -i a b', 'pytest -q', "echo 'unclosed", '',
   'git commit -m "xcodebuild; whisper"',
 ]
 
 describe('which commands are queued', () => {
-  for (const command of QUEUED) test(`queued: ${command}`, async () => expect(await whyQueue(command, roomy)).not.toBe(null))
-  for (const command of FREE) test(`free: ${command}`, async () => expect(await whyQueue(command, roomy)).toBe(null))
+  for (const command of QUEUED) test(`queued: ${command}`, async () => expect(await findHeavy(command, roomy)).not.toBe(null))
+  for (const command of FREE) test(`free: ${command}`, async () => expect(await findHeavy(command, roomy)).toBe(null))
   test('ffmpeg waits while memory is short, ls does not', async () => {
-    expect(await whyQueue('ffmpeg -i a b', tight)).not.toBe(null)
-    expect(await whyQueue('ls', tight)).toBe(null)
+    expect(await findHeavy('ffmpeg -i a b', tight)).not.toBe(null)
+    expect(await findHeavy('ls', tight)).toBe(null)
   })
 })
 
@@ -33,7 +33,8 @@ const snapshot = (jobs: unknown[], isPaused = false) => ({
 })
 
 /** The engine beneath the mod: a queue answering `jobs()`, and a record of what macq was asked. */
-function engine(on: any, jobs: () => unknown[], isPaused = false) {
+function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true } = {}) {
+  const notes: any[] = []
   const asked: string[] = []
   const toasts: string[] = []
   on('command.register', () => ({ value: { command: 'macq' } }))
@@ -43,12 +44,13 @@ function engine(on: any, jobs: () => unknown[], isPaused = false) {
   on('fs.list', () => ({ value: [] }))
   on('process.run', (_: unknown, e: any) => {
     const args = e.argv.slice(1).join(' ')
-    asked.push(args)
+    if (args === '_note') notes.push(JSON.parse(e.init?.stdin ?? e.stdin))
+    else asked.push(args)
     const stdout = args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
-  return { asked, toasts, clock: mock.clock(on) }
+  return { asked, toasts, notes, clock: mock.clock(on) }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -81,15 +83,41 @@ test('cancel asks first, then cancels that job', async ($, on) => {
   await ui.unmount()
 })
 
-test('a heavy command is refused and never runs', async ($, on) => {
-  engine(on, () => [])
+test('a heavy command is refused, noted and never runs', async ($, on) => {
+  const { notes } = engine(on, () => [job(3, 'render', 'RUNNING', '3 cpu, 2 GB'), job(4, 'upload', 'PENDING')])
   let ran = 0
   on('tool.call', () => { ran += 1; return { result: {}, text: '' } })
-  const answer = await $.tool.call({ tool: 'Bash', command: 'xcodebuild build' } as any)
+  const answer = await $.tool.call({ tool: 'Bash', command: 'cd app && TOKEN=abc xcodebuild build' } as any)
   expect(answer.deny).toContain('macq submit')
+  expect(answer.deny).toContain('Running now: render (3 cpu, 2 GB), and 1 waiting. The Mac has 9.6 GB free.')
   expect(ran).toBe(0)
+  expect(notes).toEqual([{ event: 'blocked', program: 'xcodebuild', part: 'xcodebuild build' }])
   await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
   expect(ran).toBe(1)
+  expect(notes.length).toBe(1)
+})
+
+test('a skipped command runs, and its time is noted', async ($, on) => {
+  const { notes, clock } = engine(on, () => [])
+  on('tool.call', async () => { await clock.advance(3000); return { result: {}, text: '' } })
+  const answer = await $.tool.call({ tool: 'Bash', command: 'MACQ_SKIP=1 swift build' } as any)
+  expect(answer.deny).toBe(undefined)
+  expect(notes).toEqual([{ event: 'skipped', program: 'swift build', part: 'swift build', seconds: 3 }])
+  await $.tool.call({ tool: 'Bash', command: 'MACQ_SKIP=1 ls' } as any)
+  expect(notes.length).toBe(1)
+})
+
+test('with the queue down nothing is refused, and it says so once', async ($, on) => {
+  const { notes, toasts } = engine(on, () => [], { isUp: false })
+  let ran = 0
+  on('tool.call', () => { ran += 1; return { result: {}, text: '' } })
+  for (const command of ['xcodebuild build', 'whisper a.wav']) {
+    expect((await $.tool.call({ tool: 'Bash', command } as any)).deny).toBe(undefined)
+  }
+  expect(ran).toBe(2)
+  expect(toasts.length).toBe(1)
+  expect(toasts[0]).toContain('brew services start pueue')
+  expect(notes.map(one => one.event)).toEqual(['queue down', 'queue down'])
 })
 
 test('only a job this session sent is announced when it ends', async ($, on) => {

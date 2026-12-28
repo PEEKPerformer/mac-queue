@@ -2,7 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Job, Queue } from '../types'
-import { whyQueue } from './heavy'
+import { findHeavy, isSkipped } from './heavy'
+import type { Heavy } from './heavy'
 
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
@@ -18,6 +19,8 @@ const macq = ($: EngineInterface, ...args: string[]) =>
 /** Jobs this session sent, so only it says when they end. */
 const mine = new Set<number>()
 let isReading = false
+/** Whether this session has said that the queue is down, so it says it once. */
+let hasWarned = false
 
 async function refresh($: EngineInterface) {
   if (isReading) return
@@ -43,6 +46,36 @@ async function tick($: EngineInterface) {
   const root = (await $.env.get('HEAVYQ_DIR')) ?? `${await $.env.get('HOME')}/.cache/heavyq`
   const files = await $.fs.list(`${root}/jobs`).catch(() => [])
   if (known?.jobs.some(isLive) || files.some(file => file.name.endsWith('.json'))) await refresh($)
+}
+
+/** The queue as it is now, or null when it would not take a job: no pueue, or no daemon. */
+async function look($: EngineInterface): Promise<Queue | null> {
+  try {
+    const ran = await macq($, 'queue', '--json')
+
+    return ran.exitCode === 0 ? JSON.parse(ran.stdout) : null
+  } catch {
+    return null
+  }
+}
+
+/** What Claude cannot see from its own session: the work of the others. */
+function others(now: Queue) {
+  const running = now.jobs.filter(job => job.state === 'RUNNING').map(job => `${job.name} (${job.detail})`)
+  const waiting = now.jobs.filter(job => job.state === 'PENDING').length
+  const busy = running.length > 0 ? `Running now: ${running.join(', ')}` : 'No queued job is running now'
+
+  return `${busy}${waiting > 0 ? `, and ${waiting} waiting` : ''}. The Mac has ${now.freeGb} GB free.`
+}
+
+/** Keeps what was refused or skipped, for `macq blocks`. Never holds a command up over it. */
+async function note($: EngineInterface, event: 'blocked' | 'skipped' | 'queue down', heavy: Heavy, seconds?: number) {
+  await $.process
+    .run([`${$.plugin.root}/bin/macq`, '_note'], {
+      stdin: JSON.stringify({ event, program: heavy.program, part: heavy.part, seconds }),
+      timeoutMs: 5_000,
+    })
+    .catch(() => {})
 }
 
 async function isShortOnMemory($: EngineInterface) {
@@ -78,19 +111,32 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const why = await whyQueue(e.command, () => isShortOnMemory($))
-    if (why !== null) {
-      const bin = `${$.plugin.root}/bin/macq`
+    const heavy = await findHeavy(e.command, () => isShortOnMemory($))
+    const now = heavy === null || isSkipped(e.command) ? undefined : await look($)
+    const isUp = now !== null
+    if (!isUp && !hasWarned) {
+      hasWarned = true
+      $.ui.toast('mac-queue is off: pueue is not running. To start it: brew services start pueue', { timeoutMs: 15_000 })
+    }
+    if (heavy !== null && now) {
+      await note($, 'blocked', heavy)
       return {
         deny:
-          `${why}. Send it through the Mac's job queue instead: ` +
-          `${bin} submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME -- 'COMMAND', then run ` +
-          `\`${bin} wait ID\` with run_in_background so you are told when it ends. Do not poll. ` +
+          `Other Claude sessions may be working on this Mac, and they cannot see what you start. ${heavy.why}. ` +
+          `${others(now)} Send it through the shared queue, which starts it as soon as it fits: ` +
+          "macq submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME -- 'COMMAND', then run " +
+          '`macq wait ID` with run_in_background so you are told when it ends. Do not poll. ' +
           'If this command is really quick, run it again with MACQ_SKIP=1 in front.',
       }
     }
 
+    const began = await $.clock.now()
     const ran = await next(e)
+    if (heavy !== null) {
+      // One sent to the background answers at once, so its time says nothing.
+      const seconds = e.run_in_background ? undefined : Math.round(((await $.clock.now()) - began) / 1000)
+      await note($, isUp ? 'skipped' : 'queue down', heavy, seconds)
+    }
     if (/\bmacq submit\b/.test(e.command)) {
       for (const sent of (ran.text ?? '').matchAll(/^job (\d+) submitted/gm)) mine.add(Number(sent[1]))
       void refresh($).catch(() => {})

@@ -7,6 +7,7 @@
     macq log ID [-n LINES]    output so far
     macq cancel ID [ID ...]   stop a job, or take it out of the queue
     macq resume               start the queue again after a restart paused it
+    macq blocks               which commands the mod refused, and which were skipped past it
 
 pueue holds the jobs, so they outlive the session that sent them. bin/heavy decides
 when each one starts, from a ledger in ~/.cache/heavyq. It also runs on its own, and
@@ -27,6 +28,7 @@ GROUP = "macq"
 MAX_WAIT = 7 * 86400
 GRACE = 10                 # seconds between asking a job to stop and killing it
 POLL = 2
+os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"      # an app's PATH lacks these
 
 
 def heavy():
@@ -237,6 +239,46 @@ def cancel(a):
             print(f"job {i} removed from the queue")
 
 
+def notes():
+    """What the mod refused or let past. Kept out of ~/.cache, which people empty."""
+    test = os.environ.get("HEAVYQ_DIR")
+    return Path(test) / "blocks.jsonl" if test else Path.home() / "Library/Application Support/mac-queue/blocks.jsonl"
+
+
+def _note(_):
+    d = json.load(sys.stdin)
+    line = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "folder": Path.cwd().name,
+            **{k: d[k] for k in ("event", "program", "part", "seconds") if d.get(k) is not None}}
+    path = notes()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+def blocks(a):
+    try:
+        seen = [json.loads(line) for line in notes().read_text().splitlines()]
+    except FileNotFoundError:
+        seen = []
+    if not seen:
+        return print("nothing refused yet")
+    print(f"since {seen[0]['at'][:10]}, in {notes()}\n")
+    print(f"{'PROGRAM':18}  {'BLOCKED':>7}  {'SKIPPED':>7}  TYPICAL TIME WHEN SKIPPED")
+    programs = sorted({s["program"] for s in seen}, key=lambda p: -sum(s["program"] == p for s in seen))
+    for p in programs:
+        skips = [s for s in seen if s["program"] == p and s["event"] == "skipped"]
+        times = sorted(s["seconds"] for s in skips if "seconds" in s)
+        count = sum(s["program"] == p and s["event"] == "blocked" for s in seen)
+        print(f"{p[:18]:18}  {count:>7}  {len(skips):>7}  {span(times[len(times) // 2]) if times else ''}")
+    down = sum(s["event"] == "queue down" for s in seen)
+    if down:
+        print(f"\n{down} ran unqueued because pueue was not running")
+    print()
+    for s in seen[-a.lines:]:
+        took = f"  ({span(s['seconds'])})" if "seconds" in s else ""
+        print(f"{s['at'][5:16].replace('T', ' ')}  {s['event']:10}  {s['folder'][:18]:18}  {s['part'][:80]}{took}")
+
+
 def resume(_):
     pueue("start", "-g", GROUP)
     print("queue running")
@@ -362,6 +404,10 @@ def main():
     s.add_argument("ids", type=int, nargs="+")
     s.set_defaults(fn=cancel)
     sub.add_parser("resume").set_defaults(fn=resume)
+    s = sub.add_parser("blocks")
+    s.add_argument("-n", "--lines", type=int, default=15)
+    s.set_defaults(fn=blocks)
+    sub.add_parser("_note").set_defaults(fn=_note)
     for name, fn in (("_run", _run), ("_guard", _guard)):
         s = sub.add_parser(name)
         s.add_argument("--key")

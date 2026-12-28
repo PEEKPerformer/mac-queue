@@ -33,6 +33,11 @@ order)
   ok "dependent of a failure is skipped" "$($MACQ wait $skip; echo code=$?)" "SKIPPED*code=1"
   ok "second build ran" "$($MACQ wait $b2)" "COMPLETED*after 0s*second"
   ok "json for the pane" "$($MACQ queue --json | jq -r '.jobs[-1] | "\(.id) \(.name) \(.state)"')" "$b2 build2 COMPLETED"
+  ok "no blocks yet" "$($MACQ blocks)" "nothing refused"
+  for n in '{"event":"blocked","program":"swift build","part":"swift build"}' '{"event":"skipped","program":"swift build","part":"swift build -c x","seconds":4}'; do print -r -- $n | $MACQ _note; done
+  ok "blocks are counted" "$($MACQ blocks)" "swift build*1*1*4s*skipped*swift build -c x"
+  ok "only you can read them" "$(stat -f %Lp $D/q/blocks.jsonl)" "600"
+  ok "a queue that is down says so" "$(PUEUE_CONFIG_PATH=$D/none.yml $MACQ queue --json 2>&1; echo code=$?)" "code=1"
   ok "too big is refused" "$($MACQ submit --mem 40 -- true 2>&1)" "another machine" ;;
 limits)
   slow=$(sub -n slow --mem 0.5 --time 2s -- sleep 30)

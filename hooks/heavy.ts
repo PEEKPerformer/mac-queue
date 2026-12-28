@@ -71,16 +71,29 @@ function program(words: string[]): string[] {
   }
 }
 
-/** Why the command should be queued, or null when it may run as it is. */
-export async function whyQueue(command: string, isShortOnMemory: () => Promise<boolean>): Promise<string | null> {
-  if (command.includes('MACQ_SKIP=1')) return null
+export type Heavy = {
+  program: string
+  why: string
+  /** The heavy part alone, without what stood before it: a FOO=secret in front is not kept. */
+  part: string
+}
 
+export const isSkipped = (command: string) => command.includes('MACQ_SKIP=1')
+
+/** The first heavy program in the command, or null when there is none. */
+export async function findHeavy(command: string, isShortOnMemory: () => Promise<boolean>): Promise<Heavy | null> {
   for (const words of parts(command)) {
     const rest = program(words)
     const name = base(rest[0] ?? '')
     if (rest.some(word => QUICK.has(word))) continue
-    if (ALWAYS.has(name) || WITH_WORD.has(`${name} ${rest[1]}`)) return `${name} takes a lot of memory`
-    if (SOMETIMES.has(name) && (await isShortOnMemory())) return `the Mac is short on memory, so ${name} should wait its turn`
+    const part = rest.join(' ').slice(0, 200)
+    if (WITH_WORD.has(`${name} ${rest[1]}`)) {
+      return { program: `${name} ${rest[1]}`, why: `${name} ${rest[1]} takes a lot of memory`, part }
+    }
+    if (ALWAYS.has(name)) return { program: name, why: `${name} takes a lot of memory`, part }
+    if (SOMETIMES.has(name) && (await isShortOnMemory())) {
+      return { program: name, why: `The Mac is short on memory, so ${name} should wait its turn`, part }
+    }
   }
 
   return null

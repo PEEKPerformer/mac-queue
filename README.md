@@ -1,8 +1,10 @@
 # mac-queue
 
-A Slurm-style job queue for your Mac, as a Claude Code mod. It stops parallel Claude Code
-sessions from starting builds, renders and local models all at once and running the Mac out of
-memory.
+A Slurm-style job queue for your Mac, as a Claude Code mod.
+
+Claude Code sessions cannot see each other. Each one starts a build, a render or a local model
+as if it had the Mac to itself, and together they run it out of memory. This mod gives them one
+shared queue and tells each session what the others are running.
 
 ![Claude runs swift build and the mod refuses it. Claude submits the build and tests as job 1, which waits while a render holds three of the four CPUs. The /macq pane shows both jobs. When the render ends, job 1 starts, and Claude reports that the tests passed.](docs/demo.gif)
 
@@ -19,11 +21,14 @@ claude plugin marketplace add PEEKPerformer/mac-queue
 claude plugin install mac-queue@mac-queue
 ```
 
+If Claude asks for permission each time it uses the queue, add `Bash(macq:*)` to the allowed
+tools with `/permissions`.
+
 ## What it does
 
 - **Blocks heavy commands.** When Claude starts `xcodebuild`, Whisper, Blender, a Remotion
-  render, or a Swift, Cargo or Docker build directly, the mod refuses and tells Claude to queue
-  it. It blocks `ffmpeg` and `pytest` only while the Mac is short on memory. The lists are in
+  render, or a Swift, Cargo or Docker build directly, the mod refuses. It tells Claude what is
+  already running on the Mac and how to queue the command. It blocks `ffmpeg` and `pytest` only while the Mac is short on memory. The lists are in
   the [`hooks/heavy.ts` file](hooks/heavy.ts).
 - **Starts a job when it fits.** Every session shares one CPU and memory budget. A job waits
   until its share is free and the Mac has the memory to spare.
@@ -31,6 +36,8 @@ claude plugin install mac-queue@mac-queue
   running after the session that sent them closes.
 - **Shows you the queue.** A line above the prompt appears while jobs are live. `/macq` opens a
   pane with logs and cancel buttons.
+- **Steps aside when the queue is down.** If pueue is missing or stopped, commands run as they
+  would without the mod, and it tells you once how to start pueue.
 
 ## Usage
 
@@ -54,6 +61,7 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq log ID` | Prints the output so far |
 | `macq cancel ID` | Stops a job or takes it out of the queue |
 | `macq resume` | Starts the queue again after a restart paused it |
+| `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
 
 Instead of `--cpu` and `--mem`, you can name a profile with `-p`. Two jobs that share a lock do
 not run at the same time.
@@ -79,6 +87,11 @@ change it, set these variables in your shell profile:
   `sim` or `test` job. If you do not set it, no simulator is touched.
 
 To run one blocked command anyway, put `MACQ_SKIP=1` in front of it.
+
+To see whether the list of blocked commands suits you, run `macq blocks`. A program that is often
+skipped and finishes in a few seconds does not belong on the list. The log holds the time, the
+folder's name and the heavy part of each command. It stays on your Mac, in
+`~/Library/Application Support/mac-queue/blocks.jsonl`, and you can delete it at any time.
 
 ## How it works
 
