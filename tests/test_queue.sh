@@ -164,6 +164,8 @@ record)
   c=$(sub -n after --mem 0.1 -- echo alive); ok "after a crash the queue still works" "$($MACQ wait $c; $MACQ queue; $MACQ queue --json | jq -r .pressure; $MACQ board; $MACQ notes; $MACQ blocks; $MACQ night; echo code=$?)" "COMPLETED*alive*normal*code=0"
   ok "and health says what is broken" "$($MACQ health)" "machines.json cannot be read"
   ok "without errors of its own" "$(grep -c '"e": "error"' $E)" "0"
+  python3 -c "import fcntl, time; f = open('$D/q/lock', 'w'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(12)" & sleep 0.5; began=$SECONDS
+  ok "somebody else's lock does not keep it from answering" "$($MACQ queue | head -1; $MACQ health; (( SECONDS - began < 11 )) && echo quick)" "in use*held the queue's lock*quick"; kill %1 2>/dev/null; wait 2>/dev/null
   ok "only you can read it" "$(stat -f %Lp $E)" "600" ;;
 times)
   export HEAVYQ_CPU=1

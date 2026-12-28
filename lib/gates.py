@@ -15,9 +15,11 @@ _seen = {}
 
 
 def _cached(name, seconds, look):
+    """Asked by every waiting job, so they share one answer through a file."""
     at, value = _seen.get(name, (0, None))
     if time.time() - at > seconds:
-        value = look()
+        from machines import ROOT
+        value = shared(ROOT / "seen" / f"{name.replace(' ', '-')}.json", seconds, look)
         _seen[name] = time.time(), value
     return value
 

@@ -19,7 +19,7 @@ after every job that used one: booted and idle, a simulator still holds about 3.
 
 Exit code is the command's own. 124 = ran past --timeout, 75 = never got a slot.
 """
-import argparse, fcntl, json, os, shutil, signal, subprocess, sys, time
+import argparse, ctypes, fcntl, json, os, shutil, signal, subprocess, sys, time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,6 +49,8 @@ PROFILES = {
 }
 
 
+LIBC = ctypes.CDLL(None)
+DAYS, MONTHS = "Mon Tue Wed Thu Fri Sat Sun".split(), "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 holding = False
 
 
@@ -74,10 +76,15 @@ def ticket(priority, sent):
 
 
 def born(pid):
-    """Process start time, or None if it is gone. Guards against pid reuse."""
-    r = subprocess.run(["ps", "-o", "lstart=,stat=", "-p", str(pid)], capture_output=True, text=True)
-    out = r.stdout.split()
-    return None if not out or out[-1].startswith("Z") else " ".join(out[:-1])
+    """Process start time as ps writes it, or None if it is gone. Guards against pid reuse.
+
+    Asked for every job by every waiting job each second, so it must not start a process of its own.
+    """
+    info = ctypes.create_string_buffer(136)                          # struct proc_bsdinfo
+    if LIBC.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), info, 136) != 136 or int.from_bytes(info.raw[4:8], "little") == 5:
+        return None                                                  # gone, or a zombie
+    at = time.localtime(int.from_bytes(info.raw[120:128], "little"))
+    return f"{DAYS[at.tm_wday]} {MONTHS[at.tm_mon - 1]} {at.tm_mday} {time.strftime('%H:%M:%S %Y', at)}"
 
 
 def save(job):
@@ -118,7 +125,8 @@ def load():
 
 
 def sysctl(name):
-    return int(subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip() or 0)
+    value, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
+    return value.value if LIBC.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) == 0 else 0
 
 
 def pressure():
