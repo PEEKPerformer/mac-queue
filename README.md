@@ -6,9 +6,10 @@ Claude Code sessions cannot see each other. Each one starts a build, a render or
 as if it had the Mac to itself, and together they run it out of memory. This mod gives them one
 shared queue and tells each session what the others are running.
 
-![Claude runs swift build and the mod refuses it. Claude submits the build and tests as job 1, which waits while a render holds three of the four CPUs. The /macq pane shows both jobs. When the render ends, job 1 starts, and Claude reports that the tests passed.](docs/demo.gif)
+![Two Claude sessions are asked to run swift build while a render holds three of the four CPUs. Session 1, whose user will look tomorrow, sends its build with priority 20. Session 2, whose user has a demo in 5 minutes, sees that and sends its own with priority 90. The /macq pane lists the order, the reasons and when each job will start. The demo build runs first and passes, then the other one starts.](docs/demo.gif)
 
-The recording is a real session, played faster and with the folder paths shortened.
+The recording shows two real sessions side by side in time, played faster and with the folder paths
+shortened.
 
 ## Install
 
