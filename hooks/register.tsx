@@ -12,6 +12,14 @@ const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape
 const asking = atom({ plugin: 'mac-queue', key: 'asking' } as const, null)
 const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
 
+/** Tall enough for the jobs it shows: two lines and a gap each, more where one was moved. */
+const pane = (now: Queue | null) => ({
+  id: PANE,
+  title: 'Mac queue',
+  closeOnEscape: true as const,
+  rows: Math.min(24, 5 + 3 * (now?.jobs.filter(isLive).length ?? 0) + (now?.jobs.filter(job => !isLive(job)).length ?? 0)),
+})
+
 const isLive = (job: Job) => job.state === 'RUNNING' || job.state === 'PENDING'
 const macq = ($: EngineInterface, ...args: string[]) =>
   $.process.run([`${$.plugin.root}/bin/macq`, ...args], { timeoutMs: 20_000 })
@@ -83,7 +91,7 @@ async function look($: EngineInterface): Promise<Queue | null> {
 function others(now: Queue) {
   const say = (job: Job) =>
     `${job.id ?? '-'} ${job.name} (${job.state === 'RUNNING' ? `${job.detail}, ` : ''}priority ${job.priority}` +
-    `${job.why === '' ? '' : `, "${job.why}"`})`
+    `${job.why === '' ? '' : `, "${job.why}"`}${job.when === '' ? '' : `, ${job.when}`})`
   const running = now.jobs.filter(job => job.state === 'RUNNING').map(say)
   const waiting = now.jobs.filter(job => job.state === 'PENDING').map(say)
 
@@ -129,7 +137,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'macq' }, async $ => {
     await refresh($)
-    const opened = await $.ui.open({ id: PANE, title: 'Mac queue', closeOnEscape: true })
+    const opened = await $.ui.open(pane(await read($, queue)))
     if (opened.isPlaced) return { text: 'Queue opened.' }
 
     return { text: (await macq($, 'queue')).stdout.trim() }
@@ -182,9 +190,9 @@ export const register: Register = on => {
       <Box gap="sm">
         <Text dimColor wrap="truncate">
           Mac queue: {running.length} running{waiting > 0 ? `, ${waiting} waiting` : ''} · {first.name} {first.time}
-          {first.state === 'PENDING' ? ` (${first.detail})` : ''}
+          {first.state === 'PENDING' ? ` (${first.detail})` : first.when === '' ? '' : `, ${first.when}`}
         </Text>
-        <Button key="show" label="Show" dimColor onPress={() => $.ui.open({ id: PANE, title: 'Mac queue', closeOnEscape: true })} />
+        <Button key="show" label="Show" dimColor onPress={async () => $.ui.open(pane(await read($, queue)))} />
       </Box>
     )
   })
@@ -219,7 +227,9 @@ export const register: Register = on => {
           <Text bold={job.state === 'RUNNING'} dimColor={!isLive(job)} wrap="truncate">
             {job.id ?? '-'} {job.name}
           </Text>
-          <Text dimColor>{job.state.toLowerCase()} {job.time}</Text>
+          <Text dimColor>
+            {job.state === 'PENDING' ? 'waiting' : job.state.toLowerCase()} {job.time}{job.when === '' ? '' : `, ${job.when}`}
+          </Text>
           {job.id !== null && <Button key={`log-${job.id}`} label="Log" dimColor onPress={() => showLog(job.id!)} />}
           {job.id !== null && job.state === 'PENDING' && job.priority <= 100 && (
             <Button key={`first-${job.id}`} label="First" dimColor onPress={() => first(job.id!)} />
@@ -232,13 +242,13 @@ export const register: Register = on => {
           )}
         </Box>
         {isLive(job) && (
-          <Text dimColor>
-            {'  '}{job.priority > 100 ? 'first, by you' : `priority ${job.priority}`} · {job.detail}
+          <Text dimColor wrap="truncate">
+            {'  '}{job.priority > 100 ? 'first, by you' : `priority ${job.priority}`}
+            {job.why === '' ? ` · ${job.detail}` : ` · ${job.sender.from}: ${job.why}`}
           </Text>
         )}
-        {isLive(job) && job.why !== '' && <Text dimColor>  {job.sender.from}: {job.why}</Text>}
         {isLive(job) && job.moved !== null && !job.moved.by.user && (
-          <Text dimColor>  moved from {job.moved.was} by {job.moved.by.from}: {job.moved.why}</Text>
+          <Text dimColor wrap="truncate">  moved from {job.moved.was} by {job.moved.by.from}: {job.moved.why}</Text>
         )}
       </Box>
     )

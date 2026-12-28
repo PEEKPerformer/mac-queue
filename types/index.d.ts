@@ -5,6 +5,8 @@ export type Job = {
   state: 'RUNNING' | 'PENDING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'SKIPPED' | 'TIMEOUT' | 'KILLED'
   detail: string
   time: string
+  /** What earlier runs say: "about 25s left", "starts in about 1m, takes about 40s", or nothing */
+  when: string
   /** 0 to 100, or more when the user put it first */
   priority: number
   why: string

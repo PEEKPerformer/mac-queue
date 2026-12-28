@@ -34,6 +34,12 @@ macq move ID --priority N --why REASON     any waiting job, yours or not
 
 For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs: it is killed at twice its `--mem`, or as soon as it passes `--mem` while the Mac is short on memory (state KILLED, exit 137). `--time` defaults to 12h (state TIMEOUT, exit 124).
 
+## Times
+
+Once a job has run in a project, `macq queue` says how long the same job usually takes: `about 25s left`, `starts in about 1m, takes about 40s`. These are the middle of the last five runs, so a build after a big change takes longer. Where nothing is said, it has not run before; say that you do not know.
+
+If the user has a deadline, add the start and the run time together and compare. If it will not make it, tell them at once, with the numbers, and what stands in the way.
+
 ## Priority
 
 You set the priority of your own jobs: 0 to 100, and 50 is normal. The highest waiting job starts first. No scheduler corrects you; it works because every session judges honestly and shows its reason.

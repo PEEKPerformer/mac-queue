@@ -28,7 +28,7 @@ describe('which commands are queued', () => {
 })
 
 const job = (id: number | null, name: string, state: string, detail = '', more = {}) => ({
-  id, name, state, detail, time: '4m12s', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
+  id, name, state, detail, time: '4m12s', when: '', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
 })
 const snapshot = (jobs: unknown[], isPaused = false) => ({
   isPaused, pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
@@ -66,11 +66,11 @@ const PANE = {
 } as const
 
 test('the band says what runs and what waits', async ($, on) => {
-  const { clock } = engine(on, () => [job(3, 'render', 'RUNNING'), job(4, 'whisper', 'PENDING', 'free memory')])
+  const { clock } = engine(on, () => [job(3, 'render', 'RUNNING', '', { when: 'about 25s left' }), job(4, 'whisper', 'PENDING', 'free memory')])
   await $.session.start(START)
   await clock.advance(0)
   const ui = await $.ui.mount(BAND as any)
-  expect((await ui.find({ type: 'Text' }))?.text).toContain('1 running, 1 waiting · render 4m12s')
+  expect((await ui.find({ type: 'Text' }))?.text).toContain('1 running, 1 waiting · render 4m12s, about 25s left')
   await ui.unmount()
 })
 
@@ -90,14 +90,14 @@ test('cancel asks first, then cancels that job', async ($, on) => {
 
 test('a heavy command is refused, noted and never runs', async ($, on) => {
   const { notes } = engine(on, () => [
-    job(3, 'render', 'RUNNING', '3 cpu, 2 GB'), job(4, 'upload', 'PENDING', '', { priority: 70, why: 'client call at 3' }),
+    job(3, 'render', 'RUNNING', '3 cpu, 2 GB'), job(4, 'upload', 'PENDING', '', { priority: 70, why: 'client call at 3', when: 'takes about 2m' }),
   ])
   let ran = 0
   on('tool.call', () => { ran += 1; return { result: {}, text: '' } })
   const answer = await $.tool.call({ tool: 'Bash', command: 'cd app && TOKEN=abc xcodebuild build' } as any)
   expect(answer.deny).toContain('macq submit')
   expect(answer.deny).toContain(
-    'Running now: 3 render (3 cpu, 2 GB, priority 50). Waiting, in order: 4 upload (priority 70, "client call at 3"). The Mac has 9.6 GB free.')
+    'Running now: 3 render (3 cpu, 2 GB, priority 50). Waiting, in order: 4 upload (priority 70, "client call at 3", takes about 2m). The Mac has 9.6 GB free.')
   expect(ran).toBe(0)
   expect(notes).toEqual([{ event: 'blocked', program: 'xcodebuild', part: 'xcodebuild build' }])
   await $.tool.call({ tool: 'Bash', command: 'ls' } as any)

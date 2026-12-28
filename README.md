@@ -34,6 +34,8 @@ tools with `/permissions`.
   [Priority](#priority).
 - **Starts a job when it fits.** Every session shares one CPU and memory budget. A job waits
   until its share is free and the Mac has the memory to spare.
+- **Learns how long jobs take.** After a job has run once, the queue shows how long is left and when
+  each waiting job will start, so Claude can tell you whether a build will be ready in time.
 - **Tells Claude when a job ends.** Claude waits in the background instead of polling. Jobs keep
   running after the session that sent them closes.
 - **Shows you the queue.** A line above the prompt appears while jobs are live. `/macq` opens a
@@ -121,6 +123,8 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 - [pueue](https://github.com/Nukesor/pueue) keeps the jobs, their logs and their dependencies.
 - `bin/heavy` decides when a job may start. It keeps a ledger in `~/.cache/heavyq`.
 - `bin/macq` joins the two and watches each job's memory.
+- `lib/forecast.py` estimates times. It takes the middle of the last five runs that worked, for the
+  same command in the same project, and counts all git worktrees of a project as one.
 - `hooks/register.tsx` is the mod: the block, the line above the prompt and the pane.
 - `skills/mac-queue` teaches Claude how to use the queue.
 
@@ -133,6 +137,9 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 - pueue saves each job's environment, API keys included, in
   `~/Library/Application Support/pueue`. Do not share that folder or the output of
   `pueue status --json`.
+- Estimates come from earlier runs, so a first run has none, and a clean build takes longer than
+  the estimate from quick rebuilds. The history in
+  `~/Library/Application Support/mac-queue/history.jsonl` holds times and hashes, not commands.
 - Finished jobs and their logs stay until you run `pueue clean -g macq`.
 
 ## Development
@@ -140,6 +147,7 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 ```bash
 claude plugin validate .
 claude plugin test .
+python3 tests/test_forecast.py
 tests/test_queue.sh
 ```
 

@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -71,6 +71,17 @@ priority)
   ok "a running job stays" "$($MACQ move $now --first 2>&1)" "not waiting"
   $MACQ wait $now $normal $low $high $later >/dev/null
   ok "they ran in that order" "$(tr '\n' ' ' < $D/order)" "later high low normal" ;;
+times)
+  export HEAVYQ_CPU=1
+  first=$(sub -n nap --mem 0.1 -- sleep 6); short=$(sub -n short --mem 0.1 -- sleep 3); bad=$(sub -n bad --mem 0.1 -- 'sleep 1; exit 1')
+  ok "no guess without a past run" "$($MACQ queue --json | jq -r '[.jobs[].when] | join("")')," ","
+  $MACQ wait $first $short $bad >/dev/null
+  ok "only runs that worked are kept" "$(wc -l < $D/q/history.jsonl) $(stat -f %Lp $D/q/history.jsonl)" "2 600"
+  ok "the history holds no commands" "$(grep -c -e sleep -e nap $D/q/history.jsonl)" "0"
+  again=$(sub -n nap --mem 0.1 -- 'sleep 6 2>&1 | tail -3'); until $MACQ queue | grep -q "$again  nap .*RUNNING"; do sleep 0.2; done
+  ok "it says when it starts and how long it takes" "$($MACQ submit -n short --mem 0.1 -- sleep 3)" "starts in about 5s, takes about 5s"
+  ok "a running job says what is left" "$($MACQ queue)" "RUNNING*1 cpu, 0.1 GB · about 5s left"
+  $MACQ wait $again $((again + 1)) >/dev/null ;;
 cancel)
   stop=$(sub -n stop --mem 0.5 -- "sleep 6161 & sleep 6162")
   stubborn=$(sub -n stubborn --mem 0.5 -- "trap '' TERM; while :; do sleep 0.6163; done")

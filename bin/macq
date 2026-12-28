@@ -18,6 +18,7 @@ jobs sent either way share one CPU and memory budget.
 
 Whoever sends a job sets its priority and says why. Anyone may move a waiting job if they
 say why, and the session that sent it is told. A place the user gave a job stays.
+The times shown come from how long the same job took before in the same project.
 
 macOS has no hard memory limits, so each job is watched instead: it is killed
 if it passes what it asked for while the Mac is short on memory, or passes twice
@@ -30,6 +31,10 @@ from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE.parent / "lib"))
+import forecast  # noqa: E402
+
 GROUP = "macq"
 MAX_WAIT = 7 * 86400
 GRACE = 10                 # seconds between asking a job to stop and killing it
@@ -38,7 +43,6 @@ os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local
 
 
 def heavy():
-    sys.dont_write_bytecode = True
     loader = SourceFileLoader("heavy", str(HERE / "heavy"))
     mod = module_from_spec(spec_from_loader("heavy", loader))
     loader.exec_module(mod)
@@ -131,7 +135,7 @@ def submit(a):
         sys.exit("macq: nothing to run")
     command = words[0] if len(words) == 1 else shlex.join(words)
     h = heavy()
-    cpu, mem, _ = h.PROFILES[a.profile]
+    cpu, mem, locks = h.PROFILES[a.profile]
     cpu, mem = a.cpu or min(cpu, h.CAP_CPU), a.mem or min(mem, h.CAP_MEM)
     if mem > h.CAP_MEM or cpu > h.CAP_CPU:
         sys.exit(f"macq: {cpu} cpu / {mem:g} GB is more than this Mac gives jobs ({h.CAP_CPU} cpu / {h.CAP_MEM:g} GB). "
@@ -139,7 +143,6 @@ def submit(a):
     if a.priority is not None and not a.why and not caller()["user"]:
         sys.exit("macq: say why with --why, so the other sessions can judge it against their own jobs")
     priority = 50 if a.priority is None else a.priority
-    waiting = [r for r in states()[3] if r["state"] == "PENDING"]
     groups, tasks = snapshot()
     if GROUP not in groups:
         pueue("group", "add", GROUP, "--parallel", "50")     # heavy does the limiting, not pueue
@@ -148,7 +151,8 @@ def submit(a):
             sys.exit(f"macq: no job {i} to wait for")
     name = a.name or Path(words[0].split()[0]).name
     key = secrets.token_hex(4)
-    keep(h, key, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller())
+    keep(h, key, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
+         cpu=cpu, mem=mem, locks=locks, like=forecast.likes(command, name, Path.cwd()))
     inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", a.profile, "--cpu", str(cpu),
                         "--mem", f"{mem:g}", "--time", str(a.time), "--", command])
     args = ["add", "-p", "-g", GROUP, "-l", name]
@@ -156,10 +160,14 @@ def submit(a):
         args += ["--after", str(i)]
     job = pueue(*args, "--", inner).strip()
     print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB, limit {span(a.time)}), priority {priority}")
-    for word, rows in (("waits behind", [r for r in waiting if r["priority"] >= priority]),
-                       ("goes ahead of", [r for r in waiting if r["priority"] < priority])):
-        if rows:
-            print(f"{word}: {'; '.join(map(brief, rows))}")
+    line = [r for r in states()[3] if r["state"] == "PENDING"]
+    at = next((n for n, r in enumerate(line) if str(r["id"]) == job), None)
+    if at is not None:
+        for word, rows in (("waits behind", line[:at]), ("goes ahead of", line[at + 1:])):
+            if rows:
+                print(f"{word}: {'; '.join(map(brief, rows))}")
+        if line[at]["when"]:
+            print(line[at]["when"])
     if groups.get(GROUP, {}).get("status") == "Paused":
         print("The queue is paused, so nothing starts until: macq resume")
     print(f"macq wait {job}   (run this in the background to be told when it ends)")
@@ -179,10 +187,12 @@ def states():
         ledger = h.load()
         why = {j["id"]: h.blocked_by(j, ledger) for j in ledger if j["state"] == "wait"}
     by_key = {key_of(j["cmd"]): j for j in ledger if key_of(j["cmd"])}
-    now, rows = datetime.now(timezone.utc), []
+    now, rows, past = datetime.now(timezone.utc), [], history()
 
-    def add(i, name, state, detail, sec, known={}, order=0):
-        rows.append({"id": i, "name": name or "", "state": state, "detail": detail, "sec": sec, "order": order,
+    def add(i, name, state, detail, sec, known={}, order=0, after=()):
+        rows.append({"needs": {"id": i if i is not None else f"heavy {known['id']}", "cpu": known.get("cpu", 1), "mem": known.get("mem", 1),
+                               "locks": known.get("locks", []), "after": after, "takes": forecast.usual(past, known.get("like", []))},
+                     "id": i, "name": name or "", "state": state, "detail": detail, "sec": sec, "order": order,
                      "priority": known.get("priority", 50), "why": known.get("why", ""),
                      "sender": known.get("sender") or {}, "moved": known.get("moved")})
 
@@ -213,7 +223,7 @@ def states():
             reason = f"after job {', '.join(map(str, deps))}" if deps else "queue paused: macq resume" if paused else kind.lower()
             sent = when(t["created_at"])
             add(i, t["label"], "PENDING", reason, (now - sent).total_seconds(), known,
-                h.ticket(known.get("priority", 50), known.get("sent") or int(sent.timestamp() * 1e9)))
+                h.ticket(known.get("priority", 50), known.get("sent") or int(sent.timestamp() * 1e9)), deps)
     for j in ledger:
         if not key_of(j["cmd"]):
             running = j["state"] == "run"
@@ -221,7 +231,50 @@ def states():
                 why.get(j["id"]) or f"{j['cpu']} cpu, {j['mem']:g} GB", time.time() - j["since"], j, 0 if running else j["ticket"])
     rank = {"RUNNING": 0, "PENDING": 1}
     rows.sort(key=lambda r: (rank.get(r["state"], 2), r["order"] if r["state"] == "PENDING" else 0))
+    foretell(h, rows, paused)
     return h, ledger, paused, rows
+
+
+def foretell(h, rows, paused):
+    """Adds `when` to each row: what earlier runs say about how long is left, or when it starts. Empty if they say nothing."""
+    running = [{**r["needs"], "left": forecast.left(r["needs"]["takes"], r["sec"])} for r in rows if r["state"] == "RUNNING"]
+    waiting = [r["needs"] for r in rows if r["state"] == "PENDING"]
+    begins = {} if paused else forecast.starts(running, waiting, h.CAP_CPU, h.CAP_MEM)
+    for r in rows:
+        takes, begin, said = r["needs"]["takes"], begins.get(r["needs"]["id"]), []
+        if r["state"] == "RUNNING" and takes:
+            rest = forecast.left(takes, r["sec"])
+            said = [f"about {forecast.roughly(rest)} left" if rest else f"longer than usual ({forecast.roughly(takes[0])})"]
+        elif r["state"] == "PENDING":
+            said = ([f"starts in about {forecast.roughly(begin)}"] if begin else []) + ([f"takes about {forecast.roughly(takes[0])}"] if takes else [])
+        r["when"] = ", ".join(said)
+
+
+def saved(name):
+    """A file that lasts. Not in ~/.cache, which people empty."""
+    test = os.environ.get("HEAVYQ_DIR")
+    return (Path(test) if test else Path.home() / "Library/Application Support/mac-queue") / name
+
+
+def write_down(name, line):
+    path = saved(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > 2**20:
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(lines[len(lines) // 2:]))
+    with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+def read_back(name):
+    try:
+        return [json.loads(line) for line in saved(name).read_text().splitlines()]
+    except FileNotFoundError:
+        return []
+
+
+def history():
+    return read_back("history.jsonl")
 
 
 def queue(a):
@@ -232,7 +285,7 @@ def queue(a):
     done = [r for r in rows if r not in live]
     shown = live + (done if a.all else done[-5:])
     if a.json:
-        keys = ("id", "name", "state", "detail", "priority", "why", "sender", "moved")
+        keys = ("id", "name", "state", "detail", "when", "priority", "why", "sender", "moved")
         print(json.dumps({
             "isPaused": paused, "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
@@ -247,7 +300,7 @@ def queue(a):
         print(f"{'ID':>4}  {'NAME':24}  {'STATE':9}  {'TIME':>7}  {'PRI':>3}  DETAIL")
     for r in shown:
         i = "-" if r["id"] is None else r["id"]
-        print(f"{i:>4}  {r['name'][:24]:24}  {r['state']:9}  {span(r['sec']):>7}  {r['priority']:>3}  {r['detail']}")
+        print(f"{i:>4}  {r['name'][:24]:24}  {r['state']:9}  {span(r['sec']):>7}  {r['priority']:>3}  {r['detail']}{' · ' if r['when'] else ''}{r['when']}")
         if r in live and r["why"]:
             print(f"{'':54}{r['sender'].get('from', '?')} says: {r['why']}")
         if r in live and r["moved"]:
@@ -328,30 +381,18 @@ def move(a):
     print(f"job {a.id} moved to {'the front' if a.first else f'priority {priority}'}")
 
 
-def notes():
-    """What the mod refused or let past. Kept out of ~/.cache, which people empty."""
-    test = os.environ.get("HEAVYQ_DIR")
-    return Path(test) / "blocks.jsonl" if test else Path.home() / "Library/Application Support/mac-queue/blocks.jsonl"
-
-
 def _note(_):
     d = json.load(sys.stdin)
     line = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "folder": Path.cwd().name,
             **{k: d[k] for k in ("event", "program", "part", "seconds") if d.get(k) is not None}}
-    path = notes()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as f:
-        f.write(json.dumps(line) + "\n")
+    write_down("blocks.jsonl", line)
 
 
 def blocks(a):
-    try:
-        seen = [json.loads(line) for line in notes().read_text().splitlines()]
-    except FileNotFoundError:
-        seen = []
+    seen = read_back("blocks.jsonl")
     if not seen:
         return print("nothing refused yet")
-    print(f"since {seen[0]['at'][:10]}, in {notes()}\n")
+    print(f"since {seen[0]['at'][:10]}, in {saved('blocks.jsonl')}\n")
     print(f"{'PROGRAM':18}  {'BLOCKED':>7}  {'SKIPPED':>7}  TYPICAL TIME WHEN SKIPPED")
     programs = sorted({s["program"] for s in seen}, key=lambda p: -sum(s["program"] == p for s in seen))
     for p in programs:
@@ -452,8 +493,12 @@ def _guard(a):
                 except (ProcessLookupError, PermissionError):
                     pass
     try:
+        ran = time.time() - began
         with h.locked():
-            keep(h, a.key, ran=time.time() - began, peak=peak / 2**30, asked=a.mem)
+            keep(h, a.key, ran=ran, peak=peak / 2**30, asked=a.mem)
+            if code == 0 and not stop["why"]:           # one that failed says nothing about how long it takes
+                write_down("history.jsonl", {"at": int(began), "like": about(h, a.key).get("like", []), "ran": round(ran, 1),
+                                             "peak": round(peak / 2**30, 2)})
     except OSError:
         pass
     if stop["why"]:
