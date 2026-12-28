@@ -4,16 +4,9 @@ A Slurm-style job queue for your Mac, as a Claude Code mod. It stops parallel Cl
 sessions from starting builds, renders and local models all at once and running the Mac out of
 memory.
 
-```text
-1/4 cpu · 0.5/8 GB · Mac has 9.8 GB free, pressure normal
+![Claude runs swift build and the mod refuses it. Claude submits the build and tests as job 1, which waits while a render holds three of the four CPUs. The /macq pane shows both jobs. When the render ends, job 1 starts, and Claude reports that the tests passed.](docs/demo.gif)
 
-3 render running 21s        [ Log ] [ Cancel ]
-  1 cpu, 0.5 GB
-4 upload pending 21s        [ Log ] [ Cancel ]
-  after job 3
-
-2 app-build completed 40s   [ Log ]
-```
+The recording is a real session, played faster and with the folder paths shortened.
 
 ## Install
 
