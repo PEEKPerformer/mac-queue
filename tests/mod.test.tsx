@@ -31,7 +31,7 @@ const job = (id: number | null, name: string, state: string, detail = '', more =
   id, name, state, detail, time: '4m12s', when: '', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
 })
 const snapshot = (jobs: unknown[], isPaused = false) => ({
-  isPaused, pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
+  isPaused, notes: 2, pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
 
 /** The engine beneath the mod: a queue answering `jobs()`, and a record of what macq was asked. */
@@ -79,6 +79,7 @@ test('cancel asks first, then cancels that job', async ($, on) => {
   await $.session.start(START)
   await clock.advance(0)
   const ui = await $.ui.mount(PANE as any)
+  expect(await ui.find({ type: 'Text', text: /2 notes from sessions/ })).toBeDefined()
   await ui.press({ key: 'cancel-3' })
   expect(asked).not.toContain('cancel 3')
   await ui.press({ key: 'sure-3' })

@@ -9,6 +9,7 @@ fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
+unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
 trap 'pueue shutdown >/dev/null 2>&1; sleep 0.3; rm -rf $D' EXIT
 fail=0; ok() { if [[ $2 == *$~3* ]]; then print "ok   $1"; else print "FAIL $1\n  wanted: $3\n  got: $2"; fail=1; fi }
@@ -38,6 +39,9 @@ order)
   for n in '{"event":"blocked","program":"swift build","part":"swift build"}' '{"event":"skipped","program":"swift build","part":"swift build -c x","seconds":4}'; do print -r -- $n | $MACQ _note; done
   ok "blocks are counted" "$($MACQ blocks)" "swift build*1*1*4s*skipped*swift build -c x"
   ok "only you can read them" "$(stat -f %Lp $D/q/blocks.jsonl)" "600"
+  CLAUDECODE=1 $MACQ note --job $bad 'Refused `swift build --show-bin-path`, which only prints a path.' >/dev/null; $MACQ note second one >/dev/null
+  ok "a note keeps its job and its words" "$($MACQ notes)" "1. *a session in mac-queue, version*about job $bad bad, FAILED, priority 50, exit 3*Refused \`swift build --show-bin-path\`, which*2. *you*second one"
+  ok "a closed note is gone" "$($MACQ notes --done 1; $MACQ notes; $MACQ queue --json | jq .notes)" "note 1 closed*2. *second one*1"
   ok "a queue that is down says so" "$(PUEUE_CONFIG_PATH=$D/none.yml $MACQ queue --json 2>&1; echo code=$?)" "code=1"
   ok "too big is refused" "$($MACQ submit --mem 40 -- true 2>&1)" "another machine" ;;
 limits)
@@ -50,7 +54,7 @@ limits)
   ok "over its memory on a tight Mac is killed" "$($MACQ wait $tight; echo code=$?)" "KILLED*short on memory*code=137"
   ok "over its memory on a roomy Mac is left alone" "$($MACQ wait $fine)" "COMPLETED*peak 0.3 of 0.2 GB" ;;
 priority)
-  export HEAVYQ_CPU=1; unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY
+  export HEAVYQ_CPU=1
   agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
   say() { print "echo $1 >> $D/order" }
   now=$(sub -n now --mem 0.1 -- sleep 7); sleep 1.2

@@ -17,7 +17,7 @@ const pane = (now: Queue | null) => ({
   id: PANE,
   title: 'Mac queue',
   closeOnEscape: true as const,
-  rows: Math.min(24, 5 + 3 * (now?.jobs.filter(isLive).length ?? 0) + (now?.jobs.filter(job => !isLive(job)).length ?? 0)),
+  rows: Math.min(24, 5 + Math.min(1, now?.notes ?? 0) + 3 * (now?.jobs.filter(isLive).length ?? 0) + (now?.jobs.filter(job => !isLive(job)).length ?? 0)),
 })
 
 const isLive = (job: Job) => job.state === 'RUNNING' || job.state === 'PENDING'
@@ -161,7 +161,7 @@ export const register: Register = on => {
           'You set the priority, 0 to 100 with 50 as normal: judge how soon somebody needs this result against the jobs above, ' +
           'and say who and by when in the reason, which the other sessions read. Then run ' +
           '`macq wait ID` with run_in_background so you are told when it ends. Do not poll. ' +
-          'If this command is really quick, run it again with MACQ_SKIP=1 in front.',
+          "If this command is really quick, run it again with MACQ_SKIP=1 in front, and leave a note so the list gets fixed: macq note 'WHY'.",
       }
     }
 
@@ -258,6 +258,11 @@ export const register: Register = on => {
         <Text dimColor>
           {now.cpu.used}/{now.cpu.of} cpu · {now.memory.used}/{now.memory.of} GB · Mac has {now.freeGb} GB free, pressure {now.pressure}
         </Text>
+        {now.notes > 0 && (
+          <Text dimColor>
+            {now.notes} {now.notes === 1 ? 'note' : 'notes'} from sessions about the queue. To read: macq notes
+          </Text>
+        )}
         {now.isPaused && (
           <Box gap="sm">
             <Text>Paused after a restart.</Text>

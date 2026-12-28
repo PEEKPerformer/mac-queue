@@ -11,6 +11,8 @@
     macq move ID --first      put it before everything else that waits (you, not an agent)
     macq resume               start the queue again after a restart paused it
     macq blocks               which commands the mod refused, and which were skipped past it
+    macq note TEXT [--job ID] tell whoever looks after the queue what went wrong or is missing
+    macq notes [--done N]     read those notes, or mark one as dealt with
 
 pueue holds the jobs, so they outlive the session that sent them. bin/heavy decides
 when each one starts, from a ledger in ~/.cache/heavyq. It also runs on its own, and
@@ -287,7 +289,7 @@ def queue(a):
     if a.json:
         keys = ("id", "name", "state", "detail", "when", "priority", "why", "sender", "moved")
         print(json.dumps({
-            "isPaused": paused, "pressure": word, "freeGb": round(h.free_gb(), 1),
+            "isPaused": paused, "notes": len(open_notes()), "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
             "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
             "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]}))
@@ -407,6 +409,45 @@ def blocks(a):
     for s in seen[-a.lines:]:
         took = f"  ({span(s['seconds'])})" if "seconds" in s else ""
         print(f"{s['at'][5:16].replace('T', ' ')}  {s['event']:10}  {s['folder'][:18]:18}  {s['part'][:80]}{took}")
+
+
+def note(a):
+    text = " ".join(a.text).strip()[:1500]
+    if not text:
+        sys.exit("macq: say what happened, what you expected, and the command")
+    n = sum("text" in line for line in read_back("notes.jsonl")) + 1
+    version = json.loads((HERE.parent / ".claude-plugin/plugin.json").read_text())["version"]
+    line = {"n": n, "at": datetime.now().astimezone().isoformat(timespec="seconds"), "by": caller(), "version": version, "text": text}
+    if a.job is not None:
+        row = next((r for r in states()[3] if r["id"] == a.job), None)
+        if row is None:
+            sys.exit(f"macq: no job {a.job}")
+        line["job"] = f"{a.job} {row['name']}, {row['state']}, priority {row['priority']}, {row['detail'] or 'no detail'}"
+    write_down("notes.jsonl", line)
+    print(f"note {n} kept. Nobody answers here, so carry on with your work.")
+
+
+def open_notes():
+    lines = read_back("notes.jsonl")
+    done = {line["done"] for line in lines if "done" in line}
+    return [line for line in lines if "text" in line and line["n"] not in done]
+
+
+def notes(a):
+    still = open_notes()
+    if a.done is not None:
+        if a.done not in [line["n"] for line in still]:
+            sys.exit(f"macq: no open note {a.done}")
+        write_down("notes.jsonl", {"done": a.done, "at": datetime.now().astimezone().isoformat(timespec="seconds")})
+        return print(f"note {a.done} closed")
+    if not still:
+        return print("no open notes")
+    for line in still:
+        who = "you" if line["by"]["user"] else f"a session in {line['by']['from']}"
+        print(f"{line['n']}. {line['at'][:16].replace('T', ' ')}, {who}, version {line['version']}")
+        if "job" in line:
+            print(f"   about job {line['job']}")
+        print("   " + line["text"].replace("\n", "\n   ") + "\n")
 
 
 def resume(_):
@@ -555,6 +596,13 @@ def main():
     s = sub.add_parser("blocks")
     s.add_argument("-n", "--lines", type=int, default=15)
     s.set_defaults(fn=blocks)
+    s = sub.add_parser("note")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--job", type=int, metavar="ID", help="the job it is about")
+    s.set_defaults(fn=note)
+    s = sub.add_parser("notes")
+    s.add_argument("--done", type=int, metavar="N")
+    s.set_defaults(fn=notes)
     sub.add_parser("_note").set_defaults(fn=_note)
     for name, fn in (("_run", _run), ("_guard", _guard)):
         s = sub.add_parser(name)

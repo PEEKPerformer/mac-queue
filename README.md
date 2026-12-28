@@ -68,6 +68,8 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq move ID` | Changes a waiting job's place, with `--priority N --why REASON` or `--first` |
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
+| `macq note TEXT` | Leaves a note about the queue itself, for whoever looks after it |
+| `macq notes` | Lists the open notes; `--done N` closes one |
 
 Instead of `--cpu` and `--mem`, you can name a profile with `-p`. Two jobs that share a lock do
 not run at the same time.
@@ -118,6 +120,15 @@ To see whether the list of blocked commands suits you, run `macq blocks`. A prog
 skipped and finishes in a few seconds does not belong on the list. The log holds the time, the
 folder's name and the heavy part of each command. It stays on your Mac, in
 `~/Library/Application Support/mac-queue/blocks.jsonl`, and you can delete it at any time.
+
+## Notes from the sessions
+
+Your sessions use the queue more than you do, so they are asked to say when it gets in the way: a
+quick command was refused, an estimate was far off, a message made no sense. They leave a note with
+`macq note` and carry on. The pane shows how many are open, and `macq notes` lists them.
+
+Notes stay on your Mac, in `~/Library/Application Support/mac-queue/notes.jsonl`. If one describes a
+bug in mac-queue, please [open an issue](https://github.com/PEEKPerformer/mac-queue/issues) with it.
 
 ## How it works
 

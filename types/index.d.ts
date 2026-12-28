@@ -23,6 +23,8 @@ export type Move = {
 
 export type Queue = {
   isPaused: boolean
+  /** Open notes from sessions about the queue itself, read with `macq notes` */
+  notes: number
   cpu: { used: number; of: number }
   memory: { used: number; of: number }
   freeGb: number
