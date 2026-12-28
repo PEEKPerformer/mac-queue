@@ -209,7 +209,7 @@ test('Claude reads what others posted, once, as a turn starts', async ($, on) =>
 test('after a compaction Claude reads again what still holds', async ($, on) => {
   const { told, board } = engine(on, () => [])
   const messages = [{ role: 'user', text: 'hi', toolUses: [] }]
-  on('session.compact', () => ({ messages }))
+  on('session.compact', () => ({ messages }) as any)
   Object.assign(board, { mtimeMs: 1, posts: [post(1, 'Port 3000 is taken')] })
   await $.prompt.submit({ text: 'hi' } as any)
   await $.session.compact({ trigger: 'manual', messages } as any)
