@@ -8,8 +8,8 @@
 
 The queue is machine-wide (~/.cache/heavyq), so every worktree and every Claude
 session that uses it shares one budget. A job starts when its CPU, memory and
-named locks fit beside everything running AND everything queued ahead of it:
-small jobs may slip past a big one only if they cannot delay it. The memory really
+named locks fit beside everything running AND everything queued ahead of it, by
+priority and then by age: small jobs may slip past a big one only if they cannot delay it. The memory really
 left on the Mac is checked too, because most of the load here comes from outside.
 A Mac that runs out of compressed memory panics, so when in doubt a job waits.
 
@@ -30,6 +30,7 @@ RESERVE_GB = 2.5         # left for everything outside the queue
 COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 macOS panics
 SETTLE_S = 45            # a job this young has not taken its memory yet
 MIN_DISK_GB = 10
+STEP = 10**15            # one point of priority, in ns: more than any job may wait
 SIM = os.environ.get("HEAVYQ_SIM", "")   # name prefix; empty leaves every simulator alone
 #            cpu mem  locks that only one job may hold
 PROFILES = {
@@ -58,6 +59,11 @@ def locked():
             yield
         finally:
             holding = False
+
+
+def ticket(priority, sent):
+    """Place in line, lowest first. One number, so copies of this file that know no priorities still agree."""
+    return sent - (priority - 50) * STEP
 
 
 def born(pid):
@@ -175,7 +181,8 @@ def run(a):
         sys.exit(f"heavy: only {free:.0f} GB of disk left, refusing to start")
 
     cpu, mem, locks = PROFILES[a.profile]
-    me = dict(id=f"{os.getpid()}", ticket=time.time_ns(), pid=os.getpid(), born=born(os.getpid()),
+    sent = a.sent or time.time_ns()
+    me = dict(id=f"{os.getpid()}", sent=sent, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()),
               state="wait", profile=a.profile, locks=locks, since=time.time(), cwd=os.getcwd(),
               cpu=min(a.cpu or cpu, CAP_CPU), mem=min(a.mem or mem, CAP_MEM), cmd=" ".join(cmd)[:300])
 
@@ -192,7 +199,9 @@ def run(a):
     while child is None:
         waited = time.time() - start
         with locked():
-            why = blocked_by(me, load())
+            jobs = load()
+            me.update(next((j for j in jobs if j["id"] == me["id"]), {}))      # its priority may have been changed
+            why = blocked_by(me, jobs)
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
                 try:
@@ -263,6 +272,8 @@ r = sub.add_parser("run")
 r.add_argument("-p", "--profile", choices=PROFILES, default="light")
 r.add_argument("--cpu", type=int)
 r.add_argument("--mem", type=float, help="GB")
+r.add_argument("--priority", type=int, default=50, help="higher starts first; 50 is normal")
+r.add_argument("--sent", type=int, help=argparse.SUPPRESS)      # when the job was handed to macq, in ns
 r.add_argument("--timeout", type=int, default=1800, help="seconds of running")
 r.add_argument("--max-wait", type=int, default=3600, help="seconds of queueing")
 r.add_argument("cmd", nargs=argparse.REMAINDER)

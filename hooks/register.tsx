@@ -8,7 +8,7 @@ import type { Heavy } from './heavy'
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
 
-const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-1' })
+const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-2' })
 const asking = atom({ plugin: 'mac-queue', key: 'asking' } as const, null)
 const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
 
@@ -16,8 +16,6 @@ const isLive = (job: Job) => job.state === 'RUNNING' || job.state === 'PENDING'
 const macq = ($: EngineInterface, ...args: string[]) =>
   $.process.run([`${$.plugin.root}/bin/macq`, ...args], { timeoutMs: 20_000 })
 
-/** Jobs this session sent, so only it says when they end. */
-const mine = new Set<number>()
 let isReading = false
 /** Whether this session has said that the queue is down, so it says it once. */
 let hasWarned = false
@@ -29,14 +27,36 @@ async function refresh($: EngineInterface) {
     const ran = await macq($, 'queue', '--json')
     if (ran.exitCode !== 0) return
     const now: Queue = JSON.parse(ran.stdout)
-    for (const job of now.jobs) {
-      if (job.id !== null && !isLive(job) && mine.delete(job.id)) {
-        $.ui.toast(`${job.name}: ${job.state.toLowerCase()} after ${job.time}`)
-      }
-    }
+    const before = await read($, queue)
     await update($, queue, () => now)
+    if (before !== null) await tell($, before, now)
   } finally {
     isReading = false
+  }
+}
+
+/** Tells this session about its own jobs: the person when one ends, Claude when somebody moved one. */
+async function tell($: EngineInterface, before: Queue, now: Queue) {
+  const me = await $.session.id()
+  for (const job of now.jobs) {
+    if (job.id === null || job.sender.session !== me) continue
+    const old = before.jobs.find(one => one.id === job.id)
+
+    if (!isLive(job) && (old === undefined || isLive(old))) {
+      $.ui.toast(`${job.name}: ${job.state.toLowerCase()} after ${job.time}`)
+    }
+    const { moved } = job
+    if (moved !== null && moved.at !== old?.moved?.at && moved.by.session !== me) {
+      const who = moved.by.user ? 'The user' : `Another Claude session, in ${moved.by.from},`
+      const reason = moved.why === '' ? 'No reason was given.' : `The reason given: "${moved.why}".`
+      const text =
+        `${who} moved your waiting job ${job.id} (${job.name}) from priority ${moved.was} to ${job.priority}. ${reason} ` +
+        (moved.by.user
+          ? 'Leave it there.'
+          : 'Usually nothing needs doing. If it costs more than they could know, move it back once with ' +
+            `\`macq move ${job.id} --priority N --why REASON\`; if you still disagree after that, ask the user.`)
+      await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+    }
   }
 }
 
@@ -59,13 +79,18 @@ async function look($: EngineInterface): Promise<Queue | null> {
   }
 }
 
-/** What Claude cannot see from its own session: the work of the others. */
+/** What Claude cannot see from its own session: the work of the others, and why they need it. */
 function others(now: Queue) {
-  const running = now.jobs.filter(job => job.state === 'RUNNING').map(job => `${job.name} (${job.detail})`)
-  const waiting = now.jobs.filter(job => job.state === 'PENDING').length
-  const busy = running.length > 0 ? `Running now: ${running.join(', ')}` : 'No queued job is running now'
+  const say = (job: Job) =>
+    `${job.id ?? '-'} ${job.name} (${job.state === 'RUNNING' ? `${job.detail}, ` : ''}priority ${job.priority}` +
+    `${job.why === '' ? '' : `, "${job.why}"`})`
+  const running = now.jobs.filter(job => job.state === 'RUNNING').map(say)
+  const waiting = now.jobs.filter(job => job.state === 'PENDING').map(say)
 
-  return `${busy}${waiting > 0 ? `, and ${waiting} waiting` : ''}. The Mac has ${now.freeGb} GB free.`
+  return (
+    `${running.length > 0 ? `Running now: ${running.join('; ')}` : 'No queued job is running now'}. ` +
+    `${waiting.length > 0 ? `Waiting, in order: ${waiting.join('; ')}. ` : ''}The Mac has ${now.freeGb} GB free.`
+  )
 }
 
 /** Keeps what was refused or skipped, for `macq blocks`. Never holds a command up over it. */
@@ -124,7 +149,9 @@ export const register: Register = on => {
         deny:
           `Other Claude sessions may be working on this Mac, and they cannot see what you start. ${heavy.why}. ` +
           `${others(now)} Send it through the shared queue, which starts it as soon as it fits: ` +
-          "macq submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME -- 'COMMAND', then run " +
+          "macq submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME --priority N --why REASON -- 'COMMAND'. " +
+          'You set the priority, 0 to 100 with 50 as normal: judge how soon somebody needs this result against the jobs above, ' +
+          'and say who and by when in the reason, which the other sessions read. Then run ' +
           '`macq wait ID` with run_in_background so you are told when it ends. Do not poll. ' +
           'If this command is really quick, run it again with MACQ_SKIP=1 in front.',
       }
@@ -137,10 +164,7 @@ export const register: Register = on => {
       const seconds = e.run_in_background ? undefined : Math.round(((await $.clock.now()) - began) / 1000)
       await note($, isUp ? 'skipped' : 'queue down', heavy, seconds)
     }
-    if (/\bmacq submit\b/.test(e.command)) {
-      for (const sent of (ran.text ?? '').matchAll(/^job (\d+) submitted/gm)) mine.add(Number(sent[1]))
-      void refresh($).catch(() => {})
-    }
+    if (/\bmacq (submit|move|cancel)\b/.test(e.command)) void refresh($).catch(() => {})
 
     return ran
   }).catch(($, e, next) => next(e))
@@ -179,6 +203,10 @@ export const register: Register = on => {
       const ran = await macq($, 'log', String(id), '-n', '15')
       await update($, log, () => ({ id, text: ran.stdout.trim() || 'No output yet.' }))
     }
+    const first = async (id: number) => {
+      await $.process.run([`${$.plugin.root}/bin/macq`, 'move', String(id), '--first'], { env: { MACQ_BY: 'user' } })
+      await refresh($)
+    }
     const cancel = async (id: number) => {
       await macq($, 'cancel', String(id))
       await update($, asking, () => null)
@@ -193,6 +221,9 @@ export const register: Register = on => {
           </Text>
           <Text dimColor>{job.state.toLowerCase()} {job.time}</Text>
           {job.id !== null && <Button key={`log-${job.id}`} label="Log" dimColor onPress={() => showLog(job.id!)} />}
+          {job.id !== null && job.state === 'PENDING' && job.priority <= 100 && (
+            <Button key={`first-${job.id}`} label="First" dimColor onPress={() => first(job.id!)} />
+          )}
           {job.id !== null && isLive(job) && sure !== job.id && (
             <Button key={`cancel-${job.id}`} label="Cancel" dimColor onPress={() => update($, asking, () => job.id)} />
           )}
@@ -200,7 +231,15 @@ export const register: Register = on => {
             <Button key={`sure-${job.id}`} label="Really cancel" onPress={() => cancel(job.id!)} />
           )}
         </Box>
-        {job.detail !== '' && isLive(job) && <Text dimColor>  {job.detail}</Text>}
+        {isLive(job) && (
+          <Text dimColor>
+            {'  '}{job.priority > 100 ? 'first, by you' : `priority ${job.priority}`} · {job.detail}
+          </Text>
+        )}
+        {isLive(job) && job.why !== '' && <Text dimColor>  {job.sender.from}: {job.why}</Text>}
+        {isLive(job) && job.moved !== null && !job.moved.by.user && (
+          <Text dimColor>  moved from {job.moved.was} by {job.moved.by.from}: {job.moved.why}</Text>
+        )}
       </Box>
     )
 

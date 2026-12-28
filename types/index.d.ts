@@ -5,6 +5,18 @@ export type Job = {
   state: 'RUNNING' | 'PENDING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'SKIPPED' | 'TIMEOUT' | 'KILLED'
   detail: string
   time: string
+  /** 0 to 100, or more when the user put it first */
+  priority: number
+  why: string
+  sender: { session?: string | null; from?: string }
+  moved: Move | null
+}
+
+export type Move = {
+  was: number
+  why: string
+  at: number
+  by: { user: boolean; session: string | null; from: string }
 }
 
 export type Queue = {

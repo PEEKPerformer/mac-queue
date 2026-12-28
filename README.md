@@ -30,12 +30,14 @@ tools with `/permissions`.
   render, or a Swift, Cargo or Docker build directly, the mod refuses. It tells Claude what is
   already running on the Mac and how to queue the command. It blocks `ffmpeg` and `pytest` only while the Mac is short on memory. The lists are in
   the [`hooks/heavy.ts` file](hooks/heavy.ts).
+- **Lets the sessions sort out who goes first.** Each one sets its own priority and says why. See
+  [Priority](#priority).
 - **Starts a job when it fits.** Every session shares one CPU and memory budget. A job waits
   until its share is free and the Mac has the memory to spare.
 - **Tells Claude when a job ends.** Claude waits in the background instead of polling. Jobs keep
   running after the session that sent them closes.
 - **Shows you the queue.** A line above the prompt appears while jobs are live. `/macq` opens a
-  pane with logs and cancel buttons.
+  pane where you can read a log, cancel a job or put it first.
 - **Steps aside when the queue is down.** If pueue is missing or stopped, commands run as they
   would without the mod, and it tells you once how to start pueue.
 
@@ -60,6 +62,7 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq wait ID` | Blocks until the job ends, then exits with the job's code |
 | `macq log ID` | Prints the output so far |
 | `macq cancel ID` | Stops a job or takes it out of the queue |
+| `macq move ID` | Changes a waiting job's place, with `--priority N --why REASON` or `--first` |
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
 
@@ -75,6 +78,26 @@ not run at the same time.
 | `ml` | 4 | 6 GB | ML |
 
 A profile never asks for more than the whole budget.
+
+## Priority
+
+No scheduler decides whose work matters. The session that sends a job gives it a priority from 0
+to 100, where 50 is normal, and a one-line reason:
+
+```bash
+macq submit -n figures --priority 80 --why "talk at 2 pm" -- 'python3 figures.py'
+```
+
+- Claude sees what is waiting, and why, before it picks a number.
+- Any session can move any waiting job if it says why. The session that sent the job is told.
+- You overrule all of them. Press **First** in the pane or run `macq move ID --first`, and no
+  session can move that job again.
+- A running job is never stopped to make room.
+
+The idea comes from Jane Street, where people
+[bid for time on the compute cluster](https://signalsandthreads.com/building-a-data-warehouse-from-scratch/)
+and may change each other's bids, trusting everyone to act for the whole firm. Your sessions all
+work for you, so this version has reasons where theirs has money.
 
 ## Configuration
 

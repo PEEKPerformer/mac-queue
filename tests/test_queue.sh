@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -22,7 +22,8 @@ order)
   bad=$(sub -n bad --mem 0.5 -- 'exit 3')
   dep=$(sub -n dep --mem 0.5 --after $good -- echo after)
   skip=$(sub -n skip --mem 0.5 --after $bad -- echo never)
-  b1=$(sub -n build1 -p build --mem 1 --cpu 1 -- sleep 4)
+  b1=$(sub -n build1 -p build --mem 1 --cpu 1 -- sleep 5)
+  until $MACQ queue | grep -q 'build1 .*RUNNING'; do sleep 0.2; done
   b2=$(sub -n build2 -p build --mem 1 --cpu 1 -- echo second)
   sleep 1.5
   ok "second build waits for the lock" "$($MACQ queue | grep build2)" "PENDING*lock xcode"
@@ -31,7 +32,7 @@ order)
   ok "failing job passes its code on" "$($MACQ wait $bad; echo code=$?)" "FAILED exit 3*code=3"
   ok "dependent job runs" "$($MACQ wait $dep)" "COMPLETED*after"
   ok "dependent of a failure is skipped" "$($MACQ wait $skip; echo code=$?)" "SKIPPED*code=1"
-  ok "second build ran" "$($MACQ wait $b2)" "COMPLETED*after 0s*second"
+  ok "second build ran" "$($MACQ wait $b1 $b2)" "COMPLETED*COMPLETED*after 0s*second"
   ok "json for the pane" "$($MACQ queue --json | jq -r '.jobs[-1] | "\(.id) \(.name) \(.state)"')" "$b2 build2 COMPLETED"
   ok "no blocks yet" "$($MACQ blocks)" "nothing refused"
   for n in '{"event":"blocked","program":"swift build","part":"swift build"}' '{"event":"skipped","program":"swift build","part":"swift build -c x","seconds":4}'; do print -r -- $n | $MACQ _note; done
@@ -48,6 +49,28 @@ limits)
   ok "twice its memory is killed" "$($MACQ wait $hog; echo code=$?)" "KILLED*over twice*code=137"
   ok "over its memory on a tight Mac is killed" "$($MACQ wait $tight; echo code=$?)" "KILLED*short on memory*code=137"
   ok "over its memory on a roomy Mac is left alone" "$($MACQ wait $fine)" "COMPLETED*peak 0.3 of 0.2 GB" ;;
+priority)
+  export HEAVYQ_CPU=1; unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY
+  agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
+  say() { print "echo $1 >> $D/order" }
+  now=$(sub -n now --mem 0.1 -- sleep 7); sleep 1.2
+  normal=$(sub -n normal --mem 0.1 -- "$(say normal)")
+  low=$(sub -n low --mem 0.1 --priority 20 -- "$(say low)")
+  sent=$(agent s1 submit -n high --mem 0.1 --priority 80 --why "talk at 2" -- "$(say high)"); high=${${sent#job }%% *}
+  later=$(sub -n later --mem 0.1 --priority 30 -- "$(say later)")
+  ok "it says who waits behind it" "$sent" "goes ahead of: 1 normal*2 low"
+  ok "an agent has to say why" "$(agent s1 submit --priority 90 -- true)" "say why"
+  sleep 1
+  ok "the queue lists them in order" "$($MACQ queue | awk '/PENDING/ {printf $2" "}')" "high normal later low"
+  ok "and gives the reason" "$($MACQ queue)" "says: talk at 2"
+  ok "an agent can move another's job" "$(agent s2 move $low --priority 70 --why 'blocks my build')" "moved to priority 70"
+  ok "the move and its reason are kept" "$($MACQ queue --json | jq -r ".jobs[] | select(.id==$low) | \"\(.priority) \(.moved.was) \(.moved.why) \(.moved.by.session)\"")" "70 20 blocks my build s2"
+  ok "an agent cannot put a job first" "$(agent s2 move $low --first --why x)" "only the user"
+  ok "the user can" "$($MACQ move $later --first)" "moved to the front"
+  ok "an agent cannot undo that" "$(agent s2 move $later --priority 0 --why x)" "the user put this job"
+  ok "a running job stays" "$($MACQ move $now --first 2>&1)" "not waiting"
+  $MACQ wait $now $normal $low $high $later >/dev/null
+  ok "they ran in that order" "$(tr '\n' ' ' < $D/order)" "later high low normal" ;;
 cancel)
   stop=$(sub -n stop --mem 0.5 -- "sleep 6161 & sleep 6162")
   stubborn=$(sub -n stubborn --mem 0.5 -- "trap '' TERM; while :; do sleep 0.6163; done")

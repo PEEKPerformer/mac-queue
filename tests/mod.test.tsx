@@ -27,7 +27,9 @@ describe('which commands are queued', () => {
   })
 })
 
-const job = (id: number | null, name: string, state: string, detail = '') => ({ id, name, state, detail, time: '4m12s' })
+const job = (id: number | null, name: string, state: string, detail = '', more = {}) => ({
+  id, name, state, detail, time: '4m12s', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
+})
 const snapshot = (jobs: unknown[], isPaused = false) => ({
   isPaused, pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
@@ -41,6 +43,9 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.toast', (_: unknown, e: any) => { toasts.push(e.text); return { value: undefined } })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'me' }))
+  const told: string[] = []
+  on('session.append', (_: unknown, e: any, next: any) => { told.push(e.message.content[0].text); return next(e) })
   on('fs.list', () => ({ value: [] }))
   on('process.run', (_: unknown, e: any) => {
     const args = e.argv.slice(1).join(' ')
@@ -50,7 +55,7 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
     return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
-  return { asked, toasts, notes, clock: mock.clock(on) }
+  return { asked, toasts, notes, told, clock: mock.clock(on) }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -84,12 +89,15 @@ test('cancel asks first, then cancels that job', async ($, on) => {
 })
 
 test('a heavy command is refused, noted and never runs', async ($, on) => {
-  const { notes } = engine(on, () => [job(3, 'render', 'RUNNING', '3 cpu, 2 GB'), job(4, 'upload', 'PENDING')])
+  const { notes } = engine(on, () => [
+    job(3, 'render', 'RUNNING', '3 cpu, 2 GB'), job(4, 'upload', 'PENDING', '', { priority: 70, why: 'client call at 3' }),
+  ])
   let ran = 0
   on('tool.call', () => { ran += 1; return { result: {}, text: '' } })
   const answer = await $.tool.call({ tool: 'Bash', command: 'cd app && TOKEN=abc xcodebuild build' } as any)
   expect(answer.deny).toContain('macq submit')
-  expect(answer.deny).toContain('Running now: render (3 cpu, 2 GB), and 1 waiting. The Mac has 9.6 GB free.')
+  expect(answer.deny).toContain(
+    'Running now: 3 render (3 cpu, 2 GB, priority 50). Waiting, in order: 4 upload (priority 70, "client call at 3"). The Mac has 9.6 GB free.')
   expect(ran).toBe(0)
   expect(notes).toEqual([{ event: 'blocked', program: 'xcodebuild', part: 'xcodebuild build' }])
   await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
@@ -122,15 +130,45 @@ test('with the queue down nothing is refused, and it says so once', async ($, on
 
 test('only a job this session sent is announced when it ends', async ($, on) => {
   let state = 'RUNNING'
-  const { toasts, clock } = engine(on, () => [job(7, 'mine', state), job(8, 'other', state)])
-  on('tool.call', () => ({ result: {}, text: 'job 7 submitted: mine (1 cpu, 1 GB, limit 12h00m)' }))
+  const { toasts, clock } = engine(on, () => [job(7, 'mine', state, '', { sender: { session: 'me' } }), job(8, 'other', state)])
   await $.session.start(START)
-  await $.tool.call({ tool: 'Bash', command: "macq submit -n mine -- 'sleep 9'" } as any)
   await clock.advance(10_000)
   expect(toasts).toEqual([])
   state = 'COMPLETED'
-  await clock.advance(10_000)
+  await clock.advance(20_000)
   expect(toasts).toEqual(['mine: completed after 4m12s'])
+})
+
+test('Claude is told once when another session or the user moves its job', async ($, on) => {
+  const by = (session: string | null, at: number, why: string) => ({
+    sender: { session: 'me', from: 'app' }, priority: 30, moved: { was: 50, why, at, by: { user: session === null, session, from: 'site' } },
+  })
+  let jobs = [job(7, 'build', 'PENDING', '', { sender: { session: 'me', from: 'app' } }), job(8, 'x', 'PENDING')]
+  const { told, clock } = engine(on, () => jobs)
+  await $.session.start(START)
+  await clock.advance(10_000)
+  jobs = [job(7, 'build', 'PENDING', '', by('other', 1, 'demo in 5 min')), job(8, 'x', 'PENDING', '', { ...by('other', 1, ''), sender: { session: 'else' } })]
+  await clock.advance(30_000)
+  expect(told.length).toBe(1)
+  expect(told[0]).toContain('Another Claude session, in site, moved your waiting job 7 (build) from priority 50 to 30. The reason given: "demo in 5 min".')
+  jobs = [job(7, 'build', 'PENDING', '', by('me', 2, 'mine'))]
+  await clock.advance(10_000)
+  expect(told.length).toBe(1)
+  jobs = [job(7, 'build', 'PENDING', '', by(null, 3, ''))]
+  await clock.advance(10_000)
+  expect(told[1]).toContain('The user moved your waiting job 7')
+})
+
+test('First puts a waiting job first, as the user', async ($, on) => {
+  const { asked, clock } = engine(on, () => [job(3, 'render', 'RUNNING'), job(4, 'build', 'PENDING', 'budget', { why: 'phone in hand' })])
+  await $.session.start(START)
+  await clock.advance(0)
+  const ui = await $.ui.mount(PANE as any)
+  expect(await ui.find({ key: 'first-3' })).toBe(undefined)
+  expect(await ui.find({ type: 'Text', text: /app: phone in hand/ })).toBeDefined()
+  await ui.press({ key: 'first-4' })
+  expect(asked).toContain('move 4 --first')
+  await ui.unmount()
 })
 
 test('an idle queue starts no process', async ($, on) => {

@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """macq: a Slurm-style job queue for this Mac.
 
-    macq submit [-p PROFILE] [--mem GB] [--cpu N] [--time 2h] [--after ID] [-n NAME] -- COMMAND
+    macq submit [-p PROFILE] [--mem GB] [--cpu N] [--time 2h] [--after ID] [-n NAME]
+                [--priority 0-100 --why REASON] -- COMMAND
     macq queue                what is running, waiting (and why), and recently finished
     macq wait ID [ID ...]     block until done, print the end of the log, exit with the job's code
     macq log ID [-n LINES]    output so far
     macq cancel ID [ID ...]   stop a job, or take it out of the queue
+    macq move ID --priority N --why REASON     change a waiting job's place, anyone's
+    macq move ID --first      put it before everything else that waits (you, not an agent)
     macq resume               start the queue again after a restart paused it
     macq blocks               which commands the mod refused, and which were skipped past it
 
 pueue holds the jobs, so they outlive the session that sent them. bin/heavy decides
 when each one starts, from a ledger in ~/.cache/heavyq. It also runs on its own, and
 jobs sent either way share one CPU and memory budget.
+
+Whoever sends a job sets its priority and says why. Anyone may move a waiting job if they
+say why, and the session that sent it is told. A place the user gave a job stays.
 
 macOS has no hard memory limits, so each job is watched instead: it is killed
 if it passes what it asked for while the Mac is short on memory, or passes twice
@@ -86,6 +92,32 @@ def record(h, key):
     return h.ROOT / "macq" / f"{key}.json"
 
 
+def about(h, key):
+    """What is kept on a job: priority, reason, who sent it, who moved it, and in the end what it used."""
+    try:
+        return json.loads(record(h, key).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def keep(h, key, **new):
+    path = record(h, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**about(h, key), **new}))
+    tmp.replace(path)
+
+
+def caller():
+    """Claude Code marks what its agents run. Anything else is the user, and so is the mod's pane."""
+    agent = "CLAUDECODE" in os.environ and os.environ.get("MACQ_BY") != "user"
+    return {"user": not agent, "session": os.environ.get("CLAUDE_CODE_SESSION_ID") if agent else None, "from": Path.cwd().name}
+
+
+def one_line(text):
+    return " ".join((text or "").split())[:140]
+
+
 def key_of(text):
     m = re.search(r"--key (\w+)", text)
     return m and m[1]
@@ -104,6 +136,10 @@ def submit(a):
     if mem > h.CAP_MEM or cpu > h.CAP_CPU:
         sys.exit(f"macq: {cpu} cpu / {mem:g} GB is more than this Mac gives jobs ({h.CAP_CPU} cpu / {h.CAP_MEM:g} GB). "
                  "Make the job smaller or run it on another machine.")
+    if a.priority is not None and not a.why and not caller()["user"]:
+        sys.exit("macq: say why with --why, so the other sessions can judge it against their own jobs")
+    priority = 50 if a.priority is None else a.priority
+    waiting = [r for r in states()[3] if r["state"] == "PENDING"]
     groups, tasks = snapshot()
     if GROUP not in groups:
         pueue("group", "add", GROUP, "--parallel", "50")     # heavy does the limiting, not pueue
@@ -111,20 +147,31 @@ def submit(a):
         if i not in tasks:
             sys.exit(f"macq: no job {i} to wait for")
     name = a.name or Path(words[0].split()[0]).name
-    inner = shlex.join([str(HERE / "macq"), "_run", "--key", secrets.token_hex(4), "-p", a.profile, "--cpu", str(cpu),
+    key = secrets.token_hex(4)
+    keep(h, key, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller())
+    inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", a.profile, "--cpu", str(cpu),
                         "--mem", f"{mem:g}", "--time", str(a.time), "--", command])
     args = ["add", "-p", "-g", GROUP, "-l", name]
     for i in a.after or []:
         args += ["--after", str(i)]
     job = pueue(*args, "--", inner).strip()
-    print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB, limit {span(a.time)})")
+    print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB, limit {span(a.time)}), priority {priority}")
+    for word, rows in (("waits behind", [r for r in waiting if r["priority"] >= priority]),
+                       ("goes ahead of", [r for r in waiting if r["priority"] < priority])):
+        if rows:
+            print(f"{word}: {'; '.join(map(brief, rows))}")
     if groups.get(GROUP, {}).get("status") == "Paused":
         print("The queue is paused, so nothing starts until: macq resume")
     print(f"macq wait {job}   (run this in the background to be told when it ends)")
 
 
+def brief(r):
+    name = r["name"] if r["id"] is None else f"{r['id']} {r['name']}"
+    return f"{name} (priority {r['priority']}{': ' + r['why'] if r['why'] else ''})"
+
+
 def states():
-    """[(id, name, state, detail, seconds)] for every macq job, plus jobs sent straight to heavy."""
+    """A row for every macq job, plus jobs sent straight to heavy. Live ones first, in the order they will start."""
     h = heavy()
     groups, tasks = snapshot()
     paused = groups.get(GROUP, {}).get("status") == "Paused"
@@ -133,9 +180,16 @@ def states():
         why = {j["id"]: h.blocked_by(j, ledger) for j in ledger if j["state"] == "wait"}
     by_key = {key_of(j["cmd"]): j for j in ledger if key_of(j["cmd"])}
     now, rows = datetime.now(timezone.utc), []
+
+    def add(i, name, state, detail, sec, known={}, order=0):
+        rows.append({"id": i, "name": name or "", "state": state, "detail": detail, "sec": sec, "order": order,
+                     "priority": known.get("priority", 50), "why": known.get("why", ""),
+                     "sender": known.get("sender") or {}, "moved": known.get("moved")})
+
     for i, t in sorted(tasks.items()):
         (kind, info), = t["status"].items() if isinstance(t["status"], dict) else [(t["status"], {})]
-        job = by_key.pop(key_of(t["command"]), None)
+        key = key_of(t["command"])
+        job, known = by_key.pop(key, None), about(h, key)
         start, end = when(info.get("start")), when(info.get("end"))
         ran = ((end or now) - start).total_seconds() if start else 0
         if kind == "Done":
@@ -146,25 +200,27 @@ def states():
             else:
                 state = {124: "TIMEOUT", 137: "KILLED"}.get(code, "FAILED")
             detail = [f"exit {code}"] if code else []
-            try:
-                saw = json.loads(record(h, key_of(t["command"])).read_text())
-                ran, detail = saw["ran"], detail + [f"peak {saw['peak']:.1f} of {saw['asked']:g} GB"]
-            except (OSError, ValueError):
-                pass
-            rows.append((i, t["label"], state, ", ".join(detail), ran))
+            if "peak" in known:
+                ran, detail = known["ran"], detail + [f"peak {known['peak']:.1f} of {known['asked']:g} GB"]
+            add(i, t["label"], state, ", ".join(detail), ran, known)
         elif kind == "Running" and job and job["state"] == "run":
-            rows.append((i, t["label"], "RUNNING", f"{job['cpu']} cpu, {job['mem']:g} GB", time.time() - job["since"]))
+            add(i, t["label"], "RUNNING", f"{job['cpu']} cpu, {job['mem']:g} GB", time.time() - job["since"], known)
         elif kind == "Running":
-            rows.append((i, t["label"], "PENDING", (job and why.get(job["id"])) or "starting", ran))
+            add(i, t["label"], "PENDING", (job and why.get(job["id"])) or "starting", ran, known,
+                job["ticket"] if job else h.ticket(known.get("priority", 50), known.get("sent") or time.time_ns()))
         else:
             deps = [d for d in t["dependencies"] if d in tasks and "Done" not in tasks[d]["status"]]
             reason = f"after job {', '.join(map(str, deps))}" if deps else "queue paused: macq resume" if paused else kind.lower()
-            rows.append((i, t["label"], "PENDING", reason, (now - when(t["created_at"])).total_seconds()))
+            sent = when(t["created_at"])
+            add(i, t["label"], "PENDING", reason, (now - sent).total_seconds(), known,
+                h.ticket(known.get("priority", 50), known.get("sent") or int(sent.timestamp() * 1e9)))
     for j in ledger:
         if not key_of(j["cmd"]):
-            state = "RUNNING" if j["state"] == "run" else "PENDING"
-            detail = why.get(j["id"]) or f"{j['cpu']} cpu, {j['mem']:g} GB"
-            rows.append(("-", Path(j["cwd"]).name[:18] + " (heavy)", state, detail, time.time() - j["since"]))
+            running = j["state"] == "run"
+            add(None, Path(j["cwd"]).name[:18] + " (heavy)", "RUNNING" if running else "PENDING",
+                why.get(j["id"]) or f"{j['cpu']} cpu, {j['mem']:g} GB", time.time() - j["since"], j, 0 if running else j["ticket"])
+    rank = {"RUNNING": 0, "PENDING": 1}
+    rows.sort(key=lambda r: (rank.get(r["state"], 2), r["order"] if r["state"] == "PENDING" else 0))
     return h, ledger, paused, rows
 
 
@@ -172,25 +228,31 @@ def queue(a):
     h, ledger, paused, rows = states()
     run = [j for j in ledger if j["state"] == "run"]
     word = {1: "normal", 2: "high", 4: "critical"}.get(h.pressure(), "?")
-    live = [r for r in rows if r[2] in ("RUNNING", "PENDING")]
+    live = [r for r in rows if r["state"] in ("RUNNING", "PENDING")]
     done = [r for r in rows if r not in live]
     shown = live + (done if a.all else done[-5:])
     if a.json:
+        keys = ("id", "name", "state", "detail", "priority", "why", "sender", "moved")
         print(json.dumps({
             "isPaused": paused, "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
             "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
-            "jobs": [{"id": i if isinstance(i, int) else None, "name": name or "", "state": state, "detail": detail,
-                      "time": span(sec)} for i, name, state, detail, sec in shown]}))
+            "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]}))
         return
     print(f"in use {sum(j['cpu'] for j in run)}/{h.CAP_CPU} cpu, {sum(j['mem'] for j in run):g}/{h.CAP_MEM:g} GB"
           f"   Mac: {h.free_gb():.1f} GB free, pressure {word}, {h.compressed():.0%} compressed")
     if paused:
         print("QUEUE PAUSED (pueue does this after a restart). To start it: macq resume")
     if shown:
-        print(f"{'ID':>4}  {'NAME':24}  {'STATE':9}  {'TIME':>7}  DETAIL")
-    for i, name, state, detail, sec in shown:
-        print(f"{i:>4}  {(name or '')[:24]:24}  {state:9}  {span(sec):>7}  {detail}")
+        print(f"{'ID':>4}  {'NAME':24}  {'STATE':9}  {'TIME':>7}  {'PRI':>3}  DETAIL")
+    for r in shown:
+        i = "-" if r["id"] is None else r["id"]
+        print(f"{i:>4}  {r['name'][:24]:24}  {r['state']:9}  {span(r['sec']):>7}  {r['priority']:>3}  {r['detail']}")
+        if r in live and r["why"]:
+            print(f"{'':54}{r['sender'].get('from', '?')} says: {r['why']}")
+        if r in live and r["moved"]:
+            m = r["moved"]
+            print(f"{'':54}moved from {m['was']} by {'the user' if m['by']['user'] else m['by']['from']}{': ' + m['why'] if m['why'] else ''}")
 
 
 def tail(i, lines):
@@ -214,10 +276,10 @@ def log(a):
 def wait(a):
     known(a.ids)
     pueue("wait", "-q", *map(str, a.ids), check=False)
-    rows, worst = {r[0]: r for r in states()[3]}, 0
+    rows, worst = {r["id"]: r for r in states()[3]}, 0
     for i in a.ids:
-        _, name, state, detail, sec = rows[i]
-        print(f"job {i} {name}: {state} {detail} after {span(sec)}".replace("  ", " "))
+        state, detail = rows[i]["state"], rows[i]["detail"]
+        print(f"job {i} {rows[i]['name']}: {state} {detail} after {span(rows[i]['sec'])}".replace("  ", " "))
         print(tail(i, a.lines))
         failed = re.match(r"exit (\d+)", detail)
         code = int(failed[1]) if failed else 0 if state == "COMPLETED" else 1
@@ -237,6 +299,33 @@ def cancel(a):
         else:
             pueue("remove", str(i))
             print(f"job {i} removed from the queue")
+
+
+def move(a):
+    task, h, by = known([a.id])[a.id], heavy(), caller()
+    key = key_of(task["command"])
+    if a.first and not by["user"]:
+        sys.exit("macq: only the user puts a job first. Give it a --priority from 0 to 100 and a --why.")
+    if not a.first and a.priority is None:
+        sys.exit("macq: give a --priority from 0 to 100")
+    if not a.why and not by["user"]:
+        sys.exit("macq: say why with --why. The session that sent the job is told.")
+    tasks = snapshot()[1]
+    with h.locked():
+        job = next((j for j in h.load() if key_of(j["cmd"]) == key), None)
+        if "Done" in task["status"] or job and job["state"] == "run":
+            sys.exit(f"macq: job {a.id} is not waiting any more")
+        now = about(h, key)
+        if (now.get("moved") or {}).get("by", {}).get("user") and not by["user"]:
+            sys.exit("macq: the user put this job where it is. Ask them before you move it.")
+        others = [about(h, key_of(t["command"])).get("priority", 50) for i, t in tasks.items()
+                  if i != a.id and "Done" not in t["status"]]
+        priority = max([100, *others]) + 1 if a.first else a.priority
+        keep(h, key, priority=priority, moved={"was": now.get("priority", 50), "why": one_line(a.why), "by": by, "at": time.time()})
+        if job:
+            job.update(priority=priority, ticket=h.ticket(priority, job["sent"]))
+            h.save(job)
+    print(f"job {a.id} moved to {'the front' if a.first else f'priority {priority}'}")
 
 
 def notes():
@@ -288,9 +377,10 @@ def resume(_):
 
 def _run(a):
     """What pueue starts: wait for room in the shared budget, then run the command under _guard."""
+    known = about(heavy(), a.key)           # read now: it may have been moved while it waited in pueue
     os.environ.pop("HEAVYQ_JOB", None)      # set if this was submitted from inside another job
     os.execv(HERE / "heavy", ["heavy", "run", "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
-                              "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--",
+                              "--priority", str(known.get("priority", 50)), "--sent", str(known.get("sent", 0)), "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--",
                               str(HERE / "macq"), "_guard", "--key", a.key, "--mem", f"{a.mem:g}", "--", *a.cmd[-1:]])
 
 
@@ -362,9 +452,8 @@ def _guard(a):
                 except (ProcessLookupError, PermissionError):
                     pass
     try:
-        path = record(h, a.key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"ran": time.time() - began, "peak": peak / 2**30, "asked": a.mem}))
+        with h.locked():
+            keep(h, a.key, ran=time.time() - began, peak=peak / 2**30, asked=a.mem)
     except OSError:
         pass
     if stop["why"]:
@@ -378,6 +467,12 @@ def _guard(a):
     sys.exit(code if code >= 0 else 128 - code)
 
 
+def points(text):
+    if not text.isdigit() or int(text) > 100:
+        raise argparse.ArgumentTypeError("use a whole number from 0 to 100; 50 is normal")
+    return int(text)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(required=True, metavar="COMMAND")
@@ -389,8 +484,16 @@ def main():
     s.add_argument("--cpu", type=int)
     s.add_argument("--time", type=seconds, default="12h", help="longest it may run, like 90s, 30m, 2h")
     s.add_argument("--after", type=int, action="append", metavar="ID", help="start once this job succeeds")
+    s.add_argument("--priority", type=points, metavar="0-100", help="higher starts first; 50 is normal")
+    s.add_argument("--why", help="who needs it and by when, in one line")
     s.add_argument("cmd", nargs=argparse.REMAINDER)
     s.set_defaults(fn=submit)
+    s = sub.add_parser("move")
+    s.add_argument("id", type=int)
+    s.add_argument("--priority", type=points, metavar="0-100")
+    s.add_argument("--first", action="store_true")
+    s.add_argument("--why")
+    s.set_defaults(fn=move)
     s = sub.add_parser("queue")
     s.add_argument("-a", "--all", action="store_true", help="every finished job, not only the last five")
     s.add_argument("--json", action="store_true")
