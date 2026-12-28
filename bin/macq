@@ -69,6 +69,7 @@ def heavy(on=None):
     if on:
         mod.ROOT, mod.CAP_CPU, mod.CAP_MEM = mod.ROOT / "machines" / on.name, on.cpu, on.mem
         mod.pressure, mod.free_gb, mod.compressed = lambda: 1, lambda: 1e6, lambda: 0
+        mod.room_gb, mod.busy = lambda: 0, lambda: 1e6         # nobody looks at that machine from here, so its budget holds
     return mod
 
 
@@ -162,7 +163,7 @@ def submit(a):
     command = words[0] if len(words) == 1 else shlex.join(words)
     h = heavy()
     cpu, mem, locks = h.PROFILES[a.profile]
-    cpu, mem = a.cpu or min(cpu, h.CAP_CPU), a.mem or min(mem, h.CAP_MEM)
+    cpu, mem = min(a.cpu or cpu, h.CAP_CPU if not a.on else 10**6), a.mem or min(mem, h.CAP_MEM)       # more CPUs only make it slower
     on = the_machine(a.on)
     if on:
         cpu, mem = a.cpu or h.PROFILES[a.profile][0], a.mem or h.PROFILES[a.profile][1]
@@ -198,17 +199,22 @@ def submit(a):
             sys.exit(f"macq: {e}")
         print(f"packed {count} file{'s' * (count != 1)}, {size / 2**20:.1f} MB")
     limit = a.time or (2 * 3600 if on and on.slurm else 12 * 3600)
+    like = forecast.likes(command, name, Path.cwd())
+    learned = None if on or "sim" in locks else forecast.needs(history(), like)         # a simulator's memory is not the job's own
+    book = min(learned, h.CAP_MEM) if learned else mem
     if on:
         keep(h, key, on=on.name, gpu=a.gpu, bring=a.bring or [], bundle=str(bundle) if bundle else None, limit=limit, name=name)
     keep(h, key, tonight=a.tonight, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
-         cpu=cpu, mem=mem, locks=locks, like=forecast.likes(command, name, Path.cwd()))
+         cpu=cpu, mem=book, locks=locks, like=like)
+    if learned and abs(book - mem) >= 0.2:
+        print(f"set aside {book:g} GB for it, going by what it used before; it is stopped only beyond {max(mem, book):g}")
     inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", a.profile, "--cpu", str(cpu),
-                        "--mem", f"{mem:g}", "--time", str(limit), "--", command])
+                        "--mem", f"{max(mem, book):g}", "--time", str(limit), "--", command])
     args = ["add", "-p", "-g", GROUP, "-l", name]
     for i in a.after or []:
         args += ["--after", str(i)]
     job = pueue(*args, "--", inner).strip()
-    events.log("sent", key=key, id=int(job), name=name, on=on.name if on else "mac", cpu=cpu, mem=mem, gpu=a.gpu or None, priority=priority,
+    events.log("sent", key=key, id=int(job), name=name, on=on.name if on else "mac", cpu=cpu, mem=mem, book=book, gpu=a.gpu or None, priority=priority,
                why=one_line(a.why) or None, tonight=a.tonight or None, folder=Path.cwd().name, session=caller()["session"])
     print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB{', GPU' if a.gpu else ''}, limit {span(limit)}), priority {priority}{f', on {on.name}' if on else ''}")
     if a.tonight and not on:
@@ -881,9 +887,18 @@ def stats(a):
                 total[reason] = total.get(reason, 0) + secs
         for reason, secs in sorted(total.items(), key=lambda kv: -kv[1])[:5]:
             print(f"          {span(secs):>7} {reason}")
-        spare = [e["asked"] - e["peak"] for e in ended if e.get("peak") and e["code"] == 0]
-        if spare:
-            print(f"Memory    jobs asked for {middle(spare):.1f} GB more than they used, typically")
+        lost = {}
+        for e in start:
+            for reason, secs in (e.get("wasted") or {}).items():
+                lost[reason] = lost.get(reason, 0) + secs
+        print(f"Wasted    {span(sum(lost.values()))} of waiting while the Mac had room" + (f": {', '.join(f'{span(v)} {k}' for k, v in sorted(lost.items(), key=lambda kv: -kv[1])[:3])}" if lost else ""))
+        books = {e["key"]: e.get("book", e["mem"]) for e in sent}
+        used = [(e["asked"], books.get(e["key"], e["asked"]), e["peak"]) for e in ended if e.get("peak") and e["code"] == 0]
+        if used:
+            print(f"Memory    asked for {middle([u[0] for u in used]):.1f} GB, set aside {middle([u[1] for u in used]):.1f}, used {middle([u[2] for u in used]):.1f}, typically")
+        sims = [e["sims"] for e in ended if e.get("sims")]
+        if sims:
+            print(f"          simulators used up to {max(sims):.1f} GB beside the jobs that ran them")
     block = {}
     for e in of("block"):
         block.setdefault(e["program"], {}).setdefault(e["what"], []).append(e.get("seconds") or 0)
@@ -922,12 +937,13 @@ def _run(a):
         os.environ["MACQ_TONIGHT"] = "1"
         subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())])        # on power, do not doze off before the night
     inner = [str(HERE / "macq"), "_guard", "--key", a.key, "--mem", f"{a.mem:g}", "--", *a.cmd[-1:]]
+    a.mem = min(a.mem, known.get("mem", a.mem))         # what is set aside; _guard keeps the limit it asked for
     if known.get("on"):
         on = the_machine(known["on"])
         if "HEAVYQ_DIR" in os.environ:
             os.environ["MACQ_ROOT"] = os.environ["HEAVYQ_DIR"]
         os.environ.update(MACQ_ON=on.name, HEAVYQ_DIR=str(heavy(on).ROOT), HEAVYQ_CPU=str(on.cpu), HEAVYQ_MEM=str(on.mem),
-                          HEAVYQ_FREE="1000000", HEAVYQ_PRESSURE="1", HEAVYQ_COMPRESSED="0")
+                          HEAVYQ_FREE="1000000", HEAVYQ_PRESSURE="1", HEAVYQ_COMPRESSED="0", HEAVYQ_ROOM="0.001", HEAVYQ_LOAD="1000000")
         inner[1] = "_remote"
         a.profile, a.cpu, a.mem = "ml" if known.get("gpu") else "light", 1 if on.slurm else a.cpu, 0.01 if on.slurm else a.mem
         a.time = MAX_WAIT if on.slurm else a.time
@@ -945,6 +961,12 @@ def footprint(pid):
     if libproc.proc_pid_rusage(pid, 0, buf):
         return 0
     return int.from_bytes(buf.raw[72:80], "little")     # rusage_info_v0.ri_phys_footprint
+
+
+def simulators():
+    """Bytes all booted simulators use. They run apart from the job that boots them."""
+    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
+    return sum(footprint(int(line.split(None, 1)[0])) for line in out.splitlines() if "CoreSimulator" in line or ".simruntime" in line)
 
 
 def family(me):
@@ -967,11 +989,12 @@ def started(h, key, on):
     try:
         ledger = Path(os.environ["HEAVYQ_JOB"] + ".json")
         folder = h.ROOT / "machines" / on / "jobs" if on != "mac" else h.ROOT / "jobs"
-        waits = json.loads((folder / ledger).read_text()).get("waits")
+        mine = json.loads((folder / ledger).read_text())
+        waits, wasted = mine.get("waits"), mine.get("wasted")
     except (OSError, ValueError, KeyError):
-        waits = None
+        waits = wasted = None
     sent = about(h, key).get("sent")
-    events.log("started", key=key, on=on, waited=round(time.time() - sent / 1e9) if sent else None, waits=waits or None)
+    events.log("started", key=key, on=on, waited=round(time.time() - sent / 1e9) if sent else None, waits=waits or None, wasted=wasted or None)
 
 
 def _guard(a):
@@ -979,7 +1002,8 @@ def _guard(a):
     if os.getpgrp() != me:
         os.setpgrp()
     stop = {"why": None, "code": 0, "at": 0}
-    limit, peak, began = a.mem * 2**30, 0, time.time()
+    limit, peak, sims, began = a.mem * 2**30, 0, 0, time.time()
+    has_sim = "sim" in (about(h, a.key).get("locks") or [])
     started(h, a.key, "mac")
 
     def halt(why, code):
@@ -1004,6 +1028,7 @@ def _guard(a):
         look = POLL
         now = sum(map(footprint, family(me)))
         peak = max(peak, now)
+        sims = max(sims, simulators()) if has_sim else 0
         if os.getppid() != parent:
             halt("cancelled", 143)
         elif now > 2 * limit:
@@ -1027,7 +1052,7 @@ def _guard(a):
     except OSError:
         pass
     events.log("ended", key=a.key, on="mac", code=stop["code"] if stop["why"] else code, ran=round(time.time() - began, 1),
-               peak=round(peak / 2**30, 2), asked=a.mem, stopped=stop["why"])
+               peak=round(peak / 2**30, 2), sims=round(sims / 2**30, 2) or None, asked=a.mem, stopped=stop["why"])
     if stop["why"]:
         for pid in family(me):              # anything that outlived the shell
             try:

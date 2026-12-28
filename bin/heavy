@@ -11,6 +11,9 @@ session that uses it shares one budget. A job starts when its CPU, memory and
 named locks fit beside everything running AND everything queued ahead of it, by
 priority and then by age: small jobs may slip past a big one only if they cannot delay it. The memory really
 left on the Mac is checked too, because most of the load here comes from outside.
+The budget is a guess, so it gives way to what the Mac shows: too much CPU work only
+makes things slower, and when the CPUs are not busy another job may start. Memory is
+what brings a Mac down: over the budget a job starts only if its memory is really there.
 A Mac that runs out of compressed memory panics, so when in doubt a job waits.
 
 HEAVYQ_CPU and HEAVYQ_MEM set the budget; by default it is all but four CPUs and half
@@ -36,6 +39,9 @@ CAP_MEM = float(os.environ.get("HEAVYQ_MEM") or os.sysconf("SC_PHYS_PAGES") * os
 RESERVE_GB = 2.5         # left for everything outside the queue
 COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 macOS panics
 SETTLE_S = 45            # a job this young has not taken its memory yet
+SPARE_GB = 1.5           # the same beyond the budget, where only room_gb counts
+STAGGER_S = 15           # over the budget one job starts at a time, so that the next look sees the last one
+CPUS = os.cpu_count() or 4
 MIN_DISK_GB = 10
 STEP = 10**15            # one point of priority, in ns: more than any job may wait
 SIM = os.environ.get("HEAVYQ_SIM", "")   # name prefix; empty leaves every simulator alone
@@ -147,22 +153,58 @@ def compressed():
     return float(fake) if fake else sysctl("vm.compressor.pages_compressed") / limit if limit else 0
 
 
+def room_gb():
+    """Memory nobody would miss: unused, or holding files that are also on disk. Stricter than free_gb."""
+    fake = os.environ.get("HEAVYQ_ROOM")
+    pages = sum(map(sysctl, ("vm.page_free_count", "vm.page_pageable_external_count", "vm.page_purgeable_count")))
+    return float(fake) if fake else pages * os.sysconf("SC_PAGE_SIZE") / 2**30
+
+
+def busy():
+    """The load of the last minute: at the number of CPUs all of them have work."""
+    return float(os.environ.get("HEAVYQ_LOAD") or os.getloadavg()[0])
+
+
+def has_room(me, running, ahead_gb=0):
+    """Whether the Mac could take this job now, whatever the budget says."""
+    young = sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S)
+    return (pressure() < 2 and compressed() < COMPRESSED_MAX / 2 and (busy() < CPUS or me["cpu"] <= 1)
+            and me["mem"] + ahead_gb + young <= room_gb() - SPARE_GB)
+
+
+def kept_for(running, ahead):
+    """(cpu, GB) the jobs in front need beside what runs. One that waits for a lock takes over the room of its holder."""
+    holder, cpu, mem = {lock: j["mem"] for j in running for lock in j["locks"]}, 0, 0
+    for j in ahead:
+        before = [holder[lock] for lock in j["locks"] if lock in holder]
+        mem += max(0, j["mem"] - max(before)) if before else j["mem"]
+        cpu += 0 if before else j["cpu"]
+        holder.update({lock: max(j["mem"], holder.get(lock, 0)) for lock in j["locks"]})
+    return cpu, mem
+
+
 def blocked_by(me, jobs):
     """Why this job cannot start yet, or None if it can."""
     held_back = {f.name[5:] for f in ROOT.glob("hold-*")}
     if held_back & set(me["locks"]):
         return f"hold on {'+'.join(sorted(held_back & set(me['locks'])))} jobs"
-    cpu, mem, held = CAP_CPU, CAP_MEM, set()
     running = [j for j in jobs if j["state"] == "run"]
     ahead = [j for j in jobs if j["state"] == "wait" and j["ticket"] < me["ticket"] and not held_back & set(j["locks"])]
-    for j in running + ahead:
-        cpu, mem = cpu - j["cpu"], mem - j["mem"]
-        held |= set(j["locks"])
-    clash = held & set(me["locks"])
+    clash = {lock for j in running + ahead for lock in j["locks"]} & set(me["locks"])
     if clash:
         return f"lock {'+'.join(sorted(clash))}"
-    if me["cpu"] > cpu or me["mem"] > mem:
-        return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB)"
+    ahead_cpu, ahead_mem = kept_for(running, ahead)
+    cpu = CAP_CPU - ahead_cpu - sum(j["cpu"] for j in running)
+    mem = CAP_MEM - ahead_mem - sum(j["mem"] for j in running)
+    over_mem, over_cpu = me["mem"] > mem, me["cpu"] > cpu
+    if over_mem or over_cpu:
+        # Beyond the budget everything has to be really there: idle CPUs, and memory for this job and those in front.
+        just_started = any(time.time() - j["since"] < STAGGER_S for j in running)
+        full = busy() >= CPUS and me["cpu"] > 1           # one CPU at low priority, such as a download, bothers nobody
+        if not over_mem and (just_started or full or sum(j["cpu"] for j in running) >= 2 * CPUS):
+            return f"busy CPUs (load {busy():.0f})"
+        if just_started or not has_room(me, running, ahead_mem):
+            return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB; really there: {room_gb():.1f} GB)"
     if pressure() >= 2:
         return "memory pressure"
     if me["locks"] and compressed() > COMPRESSED_MAX:
@@ -215,7 +257,7 @@ def run(a):
 
     with locked():
         save(me)
-    start, said, child, waits = time.time(), None, None, {}
+    start, said, child, waits, wasted = time.time(), None, None, {}, {}
     while child is None:
         waited = time.time() - start
         held = gate(me) if gate else None         # outside the lock: it may have to ask another machine
@@ -226,6 +268,7 @@ def run(a):
                 me.update(state="held" if held else "wait", held=held or "wait")
                 save(me)
             why = held or blocked_by(me, jobs)
+            idle = why and not held and has_room(me, [j for j in jobs if j["state"] == "run"])
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
                 try:
@@ -233,13 +276,16 @@ def run(a):
                 except OSError as e:
                     drop(me)
                     sys.exit(f"heavy: {e}")
-                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
+                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, wasted={w: round(s) for w, s in wasted.items() if s >= 1}, state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
                 save(me)
                 break
         if why.split(" (")[0] != said:
             said = why.split(" (")[0]
             print(f"heavy: waiting on {why}", file=sys.stderr, flush=True)
-        waits[said] = waits.get(said, 0) + time.time() - start - waited + 1       # this look and the second of sleep
+        spent = time.time() - start - waited + 1                                  # this look and the second of sleep
+        waits[said] = waits.get(said, 0) + spent
+        if idle:                                                                  # it waited although the Mac had room
+            wasted[said] = wasted.get(said, 0) + spent
         if waited > a.max_wait:
             with locked():
                 drop(me)

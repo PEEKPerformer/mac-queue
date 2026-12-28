@@ -312,11 +312,11 @@ async function check($: EngineInterface, command: string, isMain: boolean): Prom
     isUp: true,
     deny:
       `Other Claude sessions may be working on this Mac, and they cannot see what you start. ${heavy.why}. ` +
-      `${others(now)} Send it through the shared queue, which starts it as soon as it fits: ` +
+      `${others(now)} Do run it, through the shared queue, which starts it as soon as it fits, beside other jobs where it can: ` +
       "macq submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME --priority N --why REASON -- 'COMMAND'. " +
       'You set the priority, 0 to 100 with 50 as normal: judge how soon somebody needs this result against the jobs above, ' +
       'and say who and by when in the reason, which the other sessions read. Then run ' +
-      '`macq wait ID` with run_in_background so you are told when it ends. Do not poll. ' +
+      '`macq wait ID` with run_in_background so you are told when it ends. Do not poll, and go on with other work, more jobs included. ' +
       "If this command is really quick, run it again with MACQ_SKIP=1 in front, and leave a note so the list gets fixed: macq note 'WHY'.",
   }
 }

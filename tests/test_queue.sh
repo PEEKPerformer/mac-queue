@@ -3,12 +3,12 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
-export MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
+export HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
@@ -148,13 +148,13 @@ record)
   a=$(sub -n first --mem 0.1 -- sleep 3); sleep 1; b=$(sub -n second --mem 0.1 -- 'exit 2'); $MACQ move $b --priority 60 >/dev/null; $MACQ wait $a $b >/dev/null
   E=$D/q/events-$(date +%Y-%m).jsonl
   ok "every step of a job is on record" "$(jq -r .e $E | tr '\n' ' ')" "sent*started*sent*moved*ended*started*ended"
-  ok "with what it waited for" "$(jq -c 'select(.e=="started") | .waits' $E | tail -1)" "*budget*"
+  ok "with what it waited for" "$(jq -c 'select(.e=="started") | .waits' $E | tail -1)" "*busy CPUs*"
   ok "and how it ended" "$(jq -c 'select(.e=="ended") | [.code, .on]' $E | tail -1)" "*2,*mac*"
   ok "one session looks at the Mac for all" "$($MACQ _sample; $MACQ _sample; $MACQ _sample; cat $D/q/samples-*.jsonl | wc -l)" "1"
   ok "a look has what a crash needs" "$(jq -c '[.free>0, .disk>0, (.top|length)>0, .boot>0]' $D/q/samples-*.jsonl)" "*true,true,true,true*"
   jq -c '.boot -= 9999 | .top={"culprit":9}' $D/q/samples-*.jsonl > $D/x; cat $D/x >> $(ls $D/q/samples-*.jsonl); touch -t 202601010000 $D/q/sampled; $MACQ _sample
   ok "a restart is noticed, with the last look before it" "$($MACQ stats)" "*estart*culprit 9 GB*"
-  ok "stats sum it up" "$($MACQ stats)" "*2 sent*1 passed, 1 did not*Waiting*budget*"
+  ok "stats sum it up" "$($MACQ stats)" "*2 sent*1 passed, 1 did not*Waiting*busy CPUs*"
   ok "health is well" "$($MACQ health; echo code=$?)" "All of it works*code=0"
   $MACQ off >/dev/null; ok "and says what is not" "$($MACQ health; echo code=$?; $MACQ on)" "switched off*code=1*on"
   print 'not json' >> $E; ok "a torn line does no harm" "$($MACQ stats | head -1)" "THE LAST 7 DAYS"
@@ -167,6 +167,24 @@ record)
   python3 -c "import fcntl, time; f = open('$D/q/lock', 'w'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(12)" & sleep 0.5; began=$SECONDS
   ok "somebody else's lock does not keep it from answering" "$($MACQ queue | head -1; $MACQ health; (( SECONDS - began < 11 )) && echo quick)" "in use*held the queue's lock*quick"; kill %1 2>/dev/null; wait 2>/dev/null
   ok "only you can read it" "$(stat -f %Lp $E)" "600" ;;
+room)
+  export HEAVYQ_CPU=1 HEAVYQ_MEM=2
+  first=$(sub -n first --mem 1 -- sleep 24); sleep 1; cpu=$(sub -n cpu --cpu 2 --mem 0.5 -- echo ran); sleep 1.5
+  ok "busy CPUs hold a job" "$($MACQ queue | grep ' cpu ')" "PENDING*busy CPUs"; $MACQ cancel $cpu >/dev/null
+  cpu=$(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n cpu --mem 0.5 -- echo ran); big=$(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n big --mem 2 -- echo ran); sleep 2
+  ok "but nothing over the budget starts right behind another" "$($MACQ queue | grep -c PENDING)" "2"
+  tight=$(HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 sub -n tight --mem 0.5 -- echo ran)
+  ok "idle CPUs do not" "$($MACQ wait $cpu; $MACQ queue | grep first)" "COMPLETED*RUNNING"
+  ok "over the memory budget it starts if the memory is there" "$($MACQ wait $big; $MACQ queue | grep first)" "COMPLETED*RUNNING"
+  none=$(HEAVYQ_LOAD=1 HEAVYQ_ROOM=4 sub -n none --mem 1.8 -- echo ran); sleep 2; ok "and not if it is not" "$($MACQ queue | grep -e none -e tight)" "PENDING*PENDING*budget"; $MACQ cancel $tight >/dev/null
+  $MACQ wait $first $none >/dev/null
+  ok "a small job does not mind busy CPUs" "$(HEAVYQ_CPU=1 HEAVYQ_ROOM=9 $MACQ submit -n hold --mem 0.5 -- sleep 25 >/dev/null; sleep 16; $MACQ wait $(HEAVYQ_ROOM=9 sub -n little --mem 0.2 -- echo ran); $MACQ queue | grep hold)" "COMPLETED*RUNNING"
+  ok "waiting for nothing is on record" "$(jq -c 'select(.wasted) | .wasted' $D/q/events-*.jsonl | head -1)" "*:*"
+  ok "and in the stats" "$($MACQ stats)" "Wasted*of waiting while the Mac had room"
+  export HEAVYQ_LOAD=99; a=$(sub -n sim1 -p sim --mem 1.5 -- sleep 21); sleep 1; b=$(sub -n sim2 -p sim --mem 1.5 -- sleep 1); export HEAVYQ_LOAD=1 HEAVYQ_ROOM=9; c=$(sub -n small --mem 0.4 -- echo ran); sleep 0.5
+  ok "a job waiting for a lock does not block the next" "$($MACQ wait $c; $MACQ queue | grep sim2)" "COMPLETED*PENDING*lock sim"
+  $MACQ wait $a $b >/dev/null; eat="python3 -c 'import os,time; b=os.urandom(1<<20)*200; time.sleep(1)'"; $MACQ wait $(sub -n eat --mem 2 -- $eat) >/dev/null
+  ok "the second time it gets what it used" "$($MACQ submit -n eat --mem 2 -- $eat)" "set aside*GB for it*stopped only beyond 2"; $MACQ wait $((c + 2)) >/dev/null ;;
 times)
   export HEAVYQ_CPU=1
   first=$(sub -n nap --mem 0.1 -- sleep 6); short=$(sub -n short --mem 0.1 -- sleep 3); bad=$(sub -n bad --mem 0.1 -- 'sleep 1; exit 1')

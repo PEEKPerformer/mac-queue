@@ -33,8 +33,9 @@ tools with `/permissions`.
   the [`hooks/heavy.ts` file](hooks/heavy.ts).
 - **Lets the sessions sort out who goes first.** Each one sets its own priority and says why. See
   [Priority](#priority).
-- **Starts a job when it fits.** Every session shares one CPU and memory budget. A job waits
-  until its share is free and the Mac has the memory to spare.
+- **Starts a job when it fits.** It is strict about memory, because running out is what brings a Mac
+  down, and relaxed about CPU, because sharing it only makes jobs slower. See
+  [What decides](#what-decides).
 - **Learns how long jobs take.** After a job has run once, the queue shows how long is left and when
   each waiting job will start, so Claude can tell you whether a build will be ready in time.
 - **Knows when you are there.** Nothing starts while you are on a call or presenting, and
@@ -116,6 +117,19 @@ The idea comes from Jane Street, where people
 [bid for time on the compute cluster](https://signalsandthreads.com/building-a-data-warehouse-from-scratch/)
 and may change each other's bids, trusting everyone to act for the whole firm. Your sessions all
 work for you, so this version has reasons where theirs has money.
+
+## What decides
+
+A queue can fail in two ways: the Mac crashes, or it sits idle while jobs wait. `macq stats` counts
+both.
+
+- **Memory is strict.** Jobs share a budget. Beyond it another one starts only if its memory is
+  really free, counting only pages that are unused or can be read from disk again.
+- **CPU is not.** If the CPUs are not all busy, another job starts although the budget is used up,
+  one at a time, so that each look sees what the last one did.
+- **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
+  the memory it took before, with some to spare. It is still stopped only at the limit it asked for.
+- **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.
 
 ## Configuration
 

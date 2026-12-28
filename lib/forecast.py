@@ -49,6 +49,15 @@ def usual(history, like, on="mac"):
     return None
 
 
+def needs(history, like):
+    """GB to set aside for a job, from what it took before on this Mac. The fewer the runs, the more to spare."""
+    for mark in like:
+        peaks = [run["peak"] for run in history if mark in run["like"] and run.get("peak") and run.get("on", "mac") == "mac"][-LAST:]
+        if peaks:
+            return round(max(peaks) * 1.3 + 0.3 if len(peaks) > 2 else max(peaks) * 2 + 0.5, 1)
+    return None
+
+
 def left(takes, elapsed):
     """Seconds until a running job ends, or None if nobody can say."""
     if takes is None or elapsed >= takes[1]:
@@ -64,19 +73,20 @@ def starts(running, waiting, cpu, mem):
     now, found, line = 0, {}, list(waiting)
     on = [{**job, "end": job["left"]} for job in running]
 
-    def can_start(job, held):
-        taken = {lock for other in held for lock in other["locks"]}
-        return (job["cpu"] <= cpu - sum(o["cpu"] for o in held) and job["mem"] <= mem - sum(o["mem"] for o in held)
-                and not taken & set(job["locks"]))
-
     def next_up():
-        unfinished, ahead = {job["id"] for job in on + line}, []
+        unfinished = {job["id"] for job in on + line}
+        holder = {lock: job["mem"] for job in on for lock in job["locks"]}
+        free_cpu, free_mem = cpu - sum(o["cpu"] for o in on), mem - sum(o["mem"] for o in on)
         for job in line:
             if unfinished & set(job["after"]):
                 continue
-            if can_start(job, on + ahead):
+            before = [holder[lock] for lock in job["locks"] if lock in holder]
+            if not before and job["cpu"] <= free_cpu and job["mem"] <= free_mem:
                 return job
-            ahead.append(job)
+            # It keeps its room from those behind it; waiting for a lock, it will take over the room of the holder.
+            free_mem -= max(0, job["mem"] - max(before)) if before else job["mem"]
+            free_cpu -= 0 if before else job["cpu"]
+            holder.update({lock: max(job["mem"], holder.get(lock, 0)) for lock in job["locks"]})
         return None
 
     while line:

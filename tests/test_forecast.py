@@ -41,6 +41,15 @@ class Forecast(unittest.TestCase):
         self.assertEqual(f.starts([job(1, locks=["xcode"], left=9)], [wait(2, 5, locks=["xcode"]), wait(3, 5, mem=8)], 4, 8), {2: 9, 3: 14})
         self.assertEqual(f.starts([job(1, left=9)], [wait(2, 5, after=[1]), wait(3, 5, after=[2])], 4, 8), {2: 9, 3: 14})
         self.assertEqual(f.starts([job(1, cpu=4, left=None)], [wait(2, 5)], 4, 8), {})
+    def test_waiting_for_a_lock_keeps_no_room(self):
+        sims = [wait(i, 10, mem=5, locks=["sim"]) for i in (2, 3)]
+        self.assertEqual(f.starts([job(1, mem=5, locks=["sim"], left=10)], sims + [wait(9, 5, mem=3)], 4, 8), {2: 10, 3: 20, 9: 0})
+        self.assertEqual(f.starts([job(1, mem=2, locks=["sim"], left=10)], [sims[0], wait(9, 5, mem=4)], 4, 8), {2: 10, 9: 20})   # 3 GB more are kept
+    def test_needs(self):
+        runs = [{"like": ["a"], "ran": 1, "peak": p} for p in (9, 1, 1, 2, 1, 1)]
+        self.assertEqual(f.needs(runs, ["a"]), 2.9)
+        self.assertEqual(f.needs(runs[1:2], ["a"]), 2.5)
+        self.assertIsNone(f.needs([{"like": ["a"], "ran": 1, "peak": 4, "on": "pc"}, {"like": ["a"], "ran": 1}], ["a"]))
     def test_roughly(self):
         self.assertEqual([f.roughly(s) for s in (2, 23, 88, 91, 600, 4000)], ["5s", "25s", "90s", "2m", "10m", "1h05m"])
 

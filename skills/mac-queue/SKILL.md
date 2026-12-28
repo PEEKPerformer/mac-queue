@@ -18,6 +18,17 @@ macq cancel ID
 macq move ID --priority N --why REASON     any waiting job, yours or not
 ```
 
+## Use the whole Mac
+
+The queue is there so that sessions get more done at once, not less. An idle Mac is a loss like a crash is, only quieter.
+
+- Never skip or shrink a build, a test run or a render to spare the Mac or to be polite to other sessions. Send it; the queue finds the moment.
+- Send independent jobs all at once instead of one after another. They run side by side as far as memory allows.
+- Do not wait for the queue to empty before you send something, and do not lower a priority out of modesty.
+- What takes under half a minute and under 1 GB needs no queue. Just run it.
+- CPUs are shared freely; memory is what counts. After its first run a job gets the memory it really used set aside, so do not agonise over `--mem`.
+- If your job waits long while the Mac looks idle, that is a fault of the queue: `macq note`.
+
 ## How to use it
 
 1. Look at `macq queue`, then submit with a priority and a reason. The job keeps the current directory and environment.
