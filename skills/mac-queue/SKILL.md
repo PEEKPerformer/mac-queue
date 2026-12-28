@@ -1,6 +1,6 @@
 ---
 name: mac-queue
-description: Run heavy or long commands on this Mac through a local job queue (macq) so parallel Claude sessions do not exhaust its memory. Use before starting a build, a video render, transcription, a local ML model, a large Python job, or anything expected to take over about two minutes or 2 GB here; when a command was blocked and pointed at macq; when the user asks what is running or queued on the Mac; or to let the other sessions know something about this Mac or project that holds for a while, such as a hung simulator or a port in use (macq post). For this Mac only, not for remote clusters.
+description: Run heavy or long commands on this Mac through a local job queue (macq) so parallel Claude sessions do not exhaust its memory. Use before starting a build, a video render, transcription, a local ML model, a large Python job, or anything expected to take over about two minutes or 2 GB here; when a command was blocked and pointed at macq; when the user asks what is running or queued on the Mac; or to let the other sessions know something about this Mac or project that holds for a while, such as a hung simulator or a port in use (macq post). Also use to send a long job from this Mac to another machine or SLURM cluster it is set up for (macq submit --on), to run something overnight, or to know whether the Mac stays on with the lid closed.
 ---
 
 # mac-queue
@@ -33,6 +33,28 @@ macq move ID --priority N --why REASON     any waiting job, yours or not
 | ml: Whisper, Cellpose, local models | 4 | 6 | ML |
 
 For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs: it is killed at twice its `--mem`, or as soon as it passes `--mem` while the Mac is short on memory (state KILLED, exit 137). `--time` defaults to 12h (state TIMEOUT, exit 124).
+
+## Other machines
+
+`macq queue` and refusals name the other machines, if any are set up. `macq where [-p PROFILE] [--gpu] -- 'COMMAND'` says when each would start the job and be done. Send it with `--on`:
+
+```
+macq submit -n masks --on NAME --gpu --cpu 4 --mem 8 --send images --send run.py --bring out -- 'uv run run.py images out'
+```
+
+- The job starts in an empty folder there. `--send` copies files or folders from the current folder, keeping their paths; ignored files are left out. `--bring` fetches results into `macq-results/NAME-…` here, never over your files.
+- Your tools and environment are not there. Install what you need in the command (`uv run --with …`), and try it with a tiny input before a long run.
+- It pays off for long work. For a quick build the copying costs more than it saves.
+- A cluster is shared with other people. Send only work that needs it, with an honest `--time`, and never many jobs at once. SLURM decides when it starts; your priority only orders your user's own jobs.
+- `macq wait NAME:12345` waits for a SLURM job that was not sent with macq. Use it instead of polling squeue yourself.
+
+## When jobs hold off
+
+A job can wait although there is room; `macq queue` says why. Nothing starts on the Mac while the user is on a call or presenting. A job with a priority under 30 starts only while they are away from the keyboard, so give 30 or more to anything they expect while they work.
+
+`--tonight` is for work nobody needs before morning: long tests, big renders, batch runs. It starts at night once the user is away, and they see in the morning what passed and what failed. Write the command so that it needs no answers, and put what matters at the end of its output.
+
+You are told when the Mac is set to stay on with the lid closed, or no longer is. Otherwise closing the lid stops what runs here; `macq queue` shows the current state. Jobs on other machines go on either way.
 
 ## Times
 
@@ -86,6 +108,6 @@ If you are asked to improve the queue, start with `macq notes` and `macq blocks`
 - Cancel only jobs you submitted, unless the user asks. Other sessions share the queue.
 - A command that is blocked but really is quick can be rerun with `MACQ_SKIP=1` in front.
 - Never print `pueue status --json`: it includes every job's environment, API keys too.
-- A job larger than the whole budget is refused. Tell the user; do not shrink its `--mem` to get it in.
+- A job larger than the whole budget is refused. Offer another machine if there is one, else tell the user; do not shrink its `--mem` to get it in.
 - The user can type `/macq` to see the queue in a pane, with logs and cancel buttons.
 - If macq says the queue is paused, the Mac restarted with jobs in it. Show the user `macq queue` and ask before `macq resume`.

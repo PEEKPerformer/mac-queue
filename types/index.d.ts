@@ -7,11 +7,22 @@ export type Job = {
   time: string
   /** What earlier runs say: "about 25s left", "starts in about 1m, takes about 40s", or nothing */
   when: string
+  /** The machine it runs on, null for this Mac */
+  on: string | null
+  tonight: boolean
   /** 0 to 100, or more when the user put it first */
   priority: number
   why: string
   sender: { session?: string | null; from?: string }
   moved: Move | null
+}
+
+/** What the user has on a SLURM cluster besides the jobs sent from here, arrays as one line */
+export type Cluster = {
+  name: string
+  at: string
+  error: string | null
+  jobs: { id: string; name: string; state: string; reason: string; left: string; n: number }[]
 }
 
 export type Move = {
@@ -25,6 +36,13 @@ export type Queue = {
   isPaused: boolean
   /** Open notes from sessions about the queue itself, read with `macq notes` */
   notes: number
+  /** Whether the Mac stays awake: "stays on, also with the lid closed (Amphetamine)" */
+  mac: string
+  /** Names of other machines that take jobs */
+  machines: string[]
+  clusters: Cluster[]
+  /** Jobs of the night shift that ended since the user last looked */
+  night: { passed: number; failed: string[] }
   /** What sessions posted for each other that still holds */
   board: { n: number; until: string; text: string; from: string }[]
   cpu: { used: number; of: number }
@@ -44,7 +62,7 @@ export type Post = {
 }
 
 /** The posts Claude has read in this conversation; a new session id starts over. */
-export type Told = { session: string; posts: number[] }
+export type Told = { session: string; posts: number[]; mac?: string }
 
 export type Log = { id: number; text: string }
 

@@ -23,6 +23,13 @@ import argparse, fcntl, json, os, shutil, signal, subprocess, sys, time
 from contextlib import contextmanager
 from pathlib import Path
 
+try:                       # reasons to hold a job that has room: see lib/gates.py
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+    from gates import gate
+except ImportError:
+    gate = None
+
 ROOT = Path(os.environ.get("HEAVYQ_DIR", Path.home() / ".cache/heavyq"))
 CAP_CPU = int(os.environ.get("HEAVYQ_CPU", max(2, (os.cpu_count() or 4) - 4)))
 CAP_MEM = float(os.environ.get("HEAVYQ_MEM") or os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**31)
@@ -198,10 +205,14 @@ def run(a):
     start, said, child = time.time(), None, None
     while child is None:
         waited = time.time() - start
+        held = gate(me) if gate else None         # outside the lock: it may have to ask another machine
         with locked():
             jobs = load()
             me.update(next((j for j in jobs if j["id"] == me["id"]), {}))      # its priority may have been changed
-            why = blocked_by(me, jobs)
+            if (held or "wait") != me.get("held", "wait"):    # held jobs keep no room from the others
+                me.update(state="held" if held else "wait", held=held or "wait")
+                save(me)
+            why = held or blocked_by(me, jobs)
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
                 try:

@@ -40,10 +40,10 @@ def likes(command, name, cwd):
     return [hashlib.sha256(f"{where}\0{what}".encode()).hexdigest()[:16] for what in (gist(command), f"name {name}")]
 
 
-def usual(history, like):
-    """(typical, longest) seconds of the last runs of this job, or None if it never ran here."""
+def usual(history, like, on="mac"):
+    """(typical, longest) seconds of the last runs of this job on that machine, or None if it never ran there."""
     for mark in like:
-        times = [run["ran"] for run in history if mark in run["like"]][-LAST:]
+        times = [run["ran"] for run in history if mark in run["like"] and run.get("on", "mac") == on][-LAST:]
         if times:
             return median(times), max(times)
     return None

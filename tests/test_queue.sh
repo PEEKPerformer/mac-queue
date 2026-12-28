@@ -3,17 +3,18 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
+export MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
 trap 'pueue shutdown >/dev/null 2>&1; sleep 0.3; rm -rf $D' EXIT
 fail=0; ok() { if [[ $2 == *$~3* ]]; then print "ok   $1"; else print "FAIL $1\n  wanted: $3\n  got: $2"; fail=1; fi }
-sub() { $MACQ submit "$@" | sed -n '1s/job \([0-9]*\).*/\1/p' }
+sub() { $MACQ submit "$@" 2>&1 | tee -a $D/said | sed -n 's/^job \([0-9]*\) submitted.*/\1/p' }
 EAT="python3 -c 'import os,time; b=os.urandom(1<<20)*300; time.sleep(SECS)'"
 
 case $1 in
@@ -90,6 +91,58 @@ board)
   ok "an agent leaves the user's post up" "$(agent s1 board --remove 3)" "the user posted this"
   ok "anyone can take down the rest" "$(agent s2 board --remove 1; $MACQ board --json | jq -r '"\(.posts | length) \(.removed[0].n)"')" "taken down*2 1"
   ok "a number is never used again" "$(agent s1 post next --for 1h)" "post 5 is up" ;;
+machines)
+  # A pretend PC and a pretend cluster: both are folders here, reached with a local shell instead of ssh.
+  export HOME=$D/home PATH=$D/bin:$PATH; mkdir -p $D/{home,bin,proj/data}
+  print '{"pc": {"host": "x", "via": "local", "dir": "~/pc", "cpu": 4, "mem": 8, "gpu": true, "busy": "cat '$D'/busy 2>/dev/null"},
+          "hpc": {"host": "x", "via": "local", "kind": "slurm", "dir": "~/hpc", "partition": "general", "jobs": 1}}' > $D/q/machines.json
+  print '#!/bin/bash\nif [ "$1" = --test-only ]; then echo "sbatch: Job 1 to start at $(date -v+2H +%Y-%m-%dT%H:%M:%S) on x" >&2; exit; fi
+    id=$(( $(ls '$D'/slurm 2>/dev/null | wc -l) + 100 )); mkdir -p '$D'/slurm; f=${@: -1}; log=$(sed -n "s/^#SBATCH --output=//p" $f)
+    ( sleep 1; bash $f > $log 2>&1; rm -f '$D'/slurm/$id.on ) > /dev/null 2>&1 & echo $! > '$D'/slurm/$id.on; echo "$id"' > $D/bin/sbatch
+  print '#!/bin/bash\ncase "$*" in *--me*) echo "777_1|778|777|sweep|RUNNING|None|1:00|9:00|general"; echo "777_2|779|777|sweep|RUNNING|None|1:00|9:00|general";;
+    *) id=${3}; [ -f '$D'/slurm/$id.on ] && echo "RUNNING None";; esac; true' > $D/bin/squeue
+  print '#!/bin/bash\ncase "$*" in *555*) echo "555|old|COMPLETED|00:10|0:0";; esac' > $D/bin/sacct
+  print '#!/bin/bash\necho "$1" >> '$D'/cancelled' > $D/bin/scancel; print '#!/usr/bin/perl\nuse POSIX; shift if $ARGV[0] eq "-w"; POSIX::setsid(); exec @ARGV' > $D/bin/setsid; chmod +x $D/bin/*
+  cd $D/proj; print 'in' > data/a.txt; print secret > .env; print .env > .gitignore; git init -q .
+  one=$(sub -n far --on pc --send . --bring out --mem 1 -- 'mkdir out; cat data/a.txt > out/b.txt; ls -a; echo done')
+  two=$(sub -n slurmy --on hpc --mem 1 -- 'echo from the cluster')
+  bad=$(sub -n broken --on pc --mem 1 -- 'echo oops; exit 4')
+  long=$(sub -n long --on pc --mem 1 -- 'sleep 7171'); 
+  ok "it runs there and brings the results" "$($MACQ wait $one; cat macq-results/far-*/out/b.txt)" "COMPLETED results in macq-results/far-*done*in"
+  ok "ignored files stay home" "$($MACQ log $one | grep -c '^.env')" "0"
+  ok "a failure there is a failure here" "$($MACQ wait $bad; echo code=$?)" "FAILED exit 4*oops*code=4"
+  ok "a cluster job runs through SLURM" "$($MACQ wait $two)" "COMPLETED*as job 100*from the cluster"
+  ok "the user's other cluster jobs show, grouped" "$($MACQ queue)" "hpc:777 sweep x2  running, 9:00 left"
+  ok "macq can wait for one it did not send" "$($MACQ wait hpc:555; echo code=$?)" "555*old*COMPLETED*code=0"
+  ok "running there shows here" "$($MACQ queue | grep ' long ')" "RUNNING*on pc"
+  $MACQ cancel $long >/dev/null; sleep 6; ok "cancel reaches it" "$(pgrep -f 'sleep 7171' | wc -l)" "0"
+  print "somebody watches a film" > $D/busy; rm -f $D/q/machines/pc-busy.json
+  busy=$(sub -n later --on pc --mem 1 -- true); sleep 2
+  ok "it waits while the machine is in use" "$($MACQ queue | grep later)" "PENDING*until pc is free: somebody watches a film"
+  ok "where compares them" "$($MACQ where -n far -- 'echo hi')" "mac*starts at once, never ran there*pc*waits until pc is free*hpc*starts in about 2h00m"
+  ok "files outside the folder are refused" "$($MACQ submit --on pc --send /etc/hosts -- true 2>&1)" "outside this folder"
+  ok "a lost answer does not start it twice" "$(HEAVYQ_DIR=$D/q python3 -c "
+import sys, time; sys.dont_write_bytecode = True; sys.path.insert(0, '$HERE/../lib'); import machines
+for name, key in (('pc', 'aaaaaaaa'), ('hpc', 'bbbbbbbb')):
+    m = machines.every()[name]; print(*[(m.start(key, 'echo ran >> $D/ran-' + name), time.sleep(1.5))[0] for _ in range(2)])
+"; cat $D/ran-pc $D/ran-hpc | wc -l)" "aaaaaaaa aaaaaaaa*10[0-9] 10[0-9]*2"
+  ok "an unknown machine is refused" "$($MACQ submit --on mars -- true 2>&1)" "no machine mars. There is pc, hpc"
+  $MACQ cancel $busy > /dev/null; cd $HERE/.. ;;
+gates)
+  call="   pid 1(coreaudiod): [0x1] 00:00:10 PreventUserIdleSystemSleep named: \"x\"\n\tCreated for PID: 1.\n\tResources: audio-in BuiltInMicrophoneDevice"
+  export MACQ_ASSERTIONS=$(print $call); c=$(sub -n incall --mem 0.1 -- true); f=$(sub -n urgent --mem 0.1 -- true)
+  export MACQ_ASSERTIONS="" MACQ_IDLE=0; low=$(sub -n low --mem 0.1 --priority 20 -- true); n=$(sub -n nightly --mem 0.1 --tonight -- true); plain=$(sub -n plain --mem 0.1 -- true)
+  ok "a held job keeps no room from others" "$($MACQ wait $plain)" "COMPLETED"
+  ok "nothing starts during a call" "$($MACQ queue | grep incall)" "PENDING*until your call ends"
+  ok "low priority waits until you step away" "$($MACQ queue | grep ' low ')" "PENDING*until you step away"
+  ok "the night shift waits for the night" "$($MACQ queue | grep nightly)" "PENDING*for tonight, after 23:00"
+  $MACQ move $f --first >/dev/null; ok "what the user puts first goes even so" "$($MACQ wait $f)" "COMPLETED"
+  export MACQ_IDLE=9999; ok "low priority runs when you are away" "$($MACQ wait $(sub -n low2 --mem 0.1 --priority 20 -- true))" "COMPLETED"
+  export MACQ_HOUR=2; g=$(sub -n good --mem 0.1 --tonight -- true); b=$(sub -n bad --mem 0.1 --tonight -- false); $MACQ wait $g $b >/dev/null
+  ok "in the morning you hear how it went" "$($MACQ night; $MACQ queue --json | jq -c .night)" 'COMPLETED*good*FAILED*bad*{"passed":1,"failed":\["bad"\]}'
+  ok "once" "$($MACQ night --seen; $MACQ queue --json | jq -c .night)" '{"passed":0,"failed":\[\]}'
+  ok "it says whether the Mac stays on" "$($MACQ board; MACQ_PMSET='SleepDisabled 0' $MACQ board)" "stays on, also with the lid closed*sleeps when the lid is closed"
+  $MACQ cancel $c $low $n >/dev/null ;;
 times)
   export HEAVYQ_CPU=1
   first=$(sub -n nap --mem 0.1 -- sleep 6); short=$(sub -n short --mem 0.1 -- sleep 3); bad=$(sub -n bad --mem 0.1 -- 'sleep 1; exit 1')

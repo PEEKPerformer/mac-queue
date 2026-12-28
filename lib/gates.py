@@ -1,0 +1,128 @@
+"""When a job should hold off although there is room: the user is busy, it can wait for the night, a machine is in use."""
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+AWAY_S = 60 * float(os.environ.get("MACQ_AWAY", 5))
+NIGHT = tuple(int(hour) for hour in os.environ.get("MACQ_NIGHT", "23-7").split("-"))
+BACKGROUND = 30                 # below this priority a job keeps out of the user's way
+SHOWS = r"Keynote|Microsoft PowerPoint|Figma|spot"      # apps that hold the display on while presenting
+
+_seen = {}
+
+
+def _cached(name, seconds, look):
+    at, value = _seen.get(name, (0, None))
+    if time.time() - at > seconds:
+        value = look()
+        _seen[name] = time.time(), value
+    return value
+
+
+def _out(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def assertions():
+    fake = os.environ.get("MACQ_ASSERTIONS")
+    return fake if fake is not None else _cached("assertions", 5, lambda: _out("/usr/bin/pmset", "-g", "assertions"))
+
+
+def on_call():
+    """The microphone is in use by something other than a simulator."""
+    for pid in re.findall(r"Created for PID: (\d+)\.\s*\n\s*Resources:[^\n]*audio-in", assertions()):
+        if "CoreSimulator" not in _cached(f"pid {pid}", 600, lambda: _out("/bin/ps", "-o", "command=", "-p", pid)):
+            return True
+    return False
+
+
+def presenting():
+    return bool(re.search(rf"\((?:{SHOWS})\): [^\n]*(?:PreventUserIdleDisplaySleep|NoDisplaySleep)", assertions()))
+
+
+def away():
+    fake = os.environ.get("MACQ_IDLE")
+    if fake is not None:
+        return float(fake) >= AWAY_S
+
+    def look():
+        if re.search(r'"IOConsoleLocked"\s*=\s*Yes', _out("/usr/sbin/ioreg", "-n", "Root", "-d1")):
+            return True
+        idle = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', _out("/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4", "-r"))
+        return bool(idle) and int(idle[1]) / 1e9 >= AWAY_S
+    return _cached("away", 5, look)
+
+
+def night(hour=None):
+    hour = int(os.environ.get("MACQ_HOUR", time.localtime().tm_hour)) if hour is None else hour
+    start, end = NIGHT
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
+def stays_on():
+    """What is known about this Mac staying awake: (text, a word that changes only when it matters)."""
+    power = os.environ.get("MACQ_PMSET") or _cached("power", 5, lambda: _out("/usr/bin/pmset", "-g") + _out("/usr/bin/pmset", "-g", "batt"))
+    by = "Amphetamine" if "(Amphetamine)" in assertions() else "a sleep setting"
+    battery = re.search(r"(\d+)%; discharging", power)
+    low = f", but it runs on battery, {battery[1]}% left" if battery else ""
+    mark = "-battery" if battery else ""
+    if re.search(r"SleepDisabled\s+1", power):
+        return f"stays on, also with the lid closed ({by}){low}", "lid" + mark
+    if "(Amphetamine)" in assertions():
+        return f"stays on while the lid is open (Amphetamine){low}", "open" + mark
+    return f"sleeps when the lid is closed or nobody uses it{low}", "sleeps" + mark
+
+
+def for_mac(priority, tonight):
+    if priority > 100:                  # the user put it first
+        return None
+    if on_call():
+        return "until your call ends (the microphone is in use)"
+    if presenting():
+        return "until you finish presenting"
+    if tonight and not (night() and away()):
+        return f"for tonight, after {NIGHT[0]}:00 once you are away"
+    if priority < BACKGROUND and not away():
+        return "until you step away (low priority)"
+    return None
+
+
+def for_machine(name, priority, tonight):
+    if tonight and not night():
+        return f"for tonight, after {NIGHT[0]}:00"
+    if priority > 100:
+        return None
+    import machines
+    return machines.busy(name)
+
+
+def gate(job):
+    """Called by bin/heavy for a waiting job. A reason to hold it, or None."""
+    if os.environ.get("MACQ_GATES") == "off":
+        return None
+    name, tonight = os.environ.get("MACQ_ON"), os.environ.get("MACQ_TONIGHT") == "1"
+    priority = job.get("priority", 50)
+    return for_machine(name, priority, tonight) if name else for_mac(priority, tonight)
+
+
+def shared(path, seconds, look):
+    """A value that several processes need, looked up by one of them at a time."""
+    path = Path(path)
+    try:
+        kept = json.loads(path.read_text())
+        if time.time() - kept["at"] < seconds:
+            return kept["value"]
+    except (OSError, ValueError, KeyError):
+        pass
+    value = look()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}")
+    tmp.write_text(json.dumps({"at": time.time(), "value": value}))
+    tmp.replace(path)
+    return value

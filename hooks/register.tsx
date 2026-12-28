@@ -8,7 +8,7 @@ import type { Heavy } from './heavy'
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
 
-const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-3' })
+const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-4' })
 const asking = atom({ plugin: 'mac-queue', key: 'asking' } as const, null)
 const told = atom({ plugin: 'mac-queue', key: 'told' } as const, null)
 const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
@@ -18,7 +18,7 @@ const pane = (now: Queue | null) => ({
   id: PANE,
   title: 'Mac queue',
   closeOnEscape: true as const,
-  rows: Math.min(24, 5 + Math.min(1, now?.notes ?? 0) + (now?.board.length ? now.board.length + 1 : 0) + 3 * (now?.jobs.filter(isLive).length ?? 0) + (now?.jobs.filter(job => !isLive(job)).length ?? 0)),
+  rows: Math.min(28, 6 + (now?.clusters ?? []).reduce((sum, one) => sum + 2 + Math.min(9, one.jobs.length), 0) + Math.min(1, now?.notes ?? 0) + (now?.board.length ? now.board.length + 1 : 0) + 3 * (now?.jobs.filter(isLive).length ?? 0) + (now?.jobs.filter(job => !isLive(job)).length ?? 0)),
 })
 
 const isLive = (job: Job) => job.state === 'RUNNING' || job.state === 'PENDING'
@@ -29,6 +29,8 @@ let isReading = false
 /** When the board's file last changed, as Claude's reading and as the pane know it: an unchanged board costs one look. */
 let readAt = 0
 let drawnAt = 0
+/** When this session last asked whether the Mac stays on. */
+let askedAt = 0
 /** Whether this session has said that the queue is down, so it says it once. */
 let hasWarned = false
 
@@ -83,22 +85,36 @@ async function boardChangedAt($: EngineInterface) {
  * Lets Claude read what is new on the board. Called as a turn starts and between commands, not on a
  * timer, so that a session left idle overnight never reads what stopped being true hours ago.
  */
-async function readBoard($: EngineInterface) {
+async function readBoard($: EngineInterface, isTurnStart: boolean) {
   const changedAt = await boardChangedAt($)
-  if (changedAt === readAt) return
+  const now = await $.clock.now()
+  const isDue = isTurnStart && now - askedAt > 120_000
+  if (changedAt === readAt && !isDue) return
   const ran = await macq($, 'board', '--json')
   if (ran.exitCode !== 0) return
   readAt = changedAt
-  const { posts, removed }: { posts: Post[]; removed: Post[] } = JSON.parse(ran.stdout)
+  askedAt = now
+  const { posts, removed, mac, macState }: { posts: Post[]; removed: Post[]; mac: string; macState: string } = JSON.parse(ran.stdout)
   const me = await $.session.id()
   const before = await read($, told)
   const known = before?.session === me ? before.posts : []
 
   const fresh = posts.filter(post => !known.includes(post.n) && post.by.session !== me)
   const over = removed.filter(post => known.includes(post.n) && post.by.session !== me)
+  const macBefore = before?.session === me ? before.mac : undefined
+  // Sleeping with the lid closed is what a Mac does; worth a word only when it is otherwise, or was.
+  const isMacNews = macState !== macBefore && !(macBefore === undefined && macState === 'sleeps')
+  if (isMacNews) {
+    await update($, told, () => ({ session: me, posts: [...known], mac: macState }))
+    const so = macState.startsWith('lid')
+      ? 'Long jobs here go on while the user is away.'
+      : 'A job here stops when the Mac sleeps, so mind that with long ones.'
+    await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: `This Mac ${mac}. ${so}` }] } })
+  }
   if (fresh.length + over.length === 0) return
   await update($, told, () => ({
     session: me,
+    mac: macState,
     posts: [...known.filter(n => !over.some(post => post.n === n)), ...fresh.map(post => post.n)],
   }))
 
@@ -143,14 +159,19 @@ async function look($: EngineInterface): Promise<Queue | null> {
 /** What Claude cannot see from its own session: the work of the others, and why they need it. */
 function others(now: Queue) {
   const say = (job: Job) =>
-    `${job.id ?? '-'} ${job.name} (${job.state === 'RUNNING' ? `${job.detail}, ` : ''}priority ${job.priority}` +
+    `${job.id ?? '-'} ${job.name} (${job.state === 'RUNNING' ? `${job.detail}, ` : ''}${job.tonight ? 'for tonight, ' : ''}priority ${job.priority}` +
     `${job.why === '' ? '' : `, "${job.why}"`}${job.when === '' ? '' : `, ${job.when}`})`
   const running = now.jobs.filter(job => job.state === 'RUNNING').map(say)
   const waiting = now.jobs.filter(job => job.state === 'PENDING').map(say)
 
+  const elsewhere =
+    now.machines.length === 0
+      ? ''
+      : ` For long work there are also other machines: ${now.machines.join(', ')} (\`macq where -- 'COMMAND'\` compares them, --on NAME sends it).`
+
   return (
     `${running.length > 0 ? `Running now: ${running.join('; ')}` : 'No queued job is running now'}. ` +
-    `${waiting.length > 0 ? `Waiting, in order: ${waiting.join('; ')}. ` : ''}The Mac has ${now.freeGb} GB free.`
+    `${waiting.length > 0 ? `Waiting, in order: ${waiting.join('; ')}. ` : ''}The Mac has ${now.freeGb} GB free.${elsewhere}`
   )
 }
 
@@ -197,7 +218,7 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    await readBoard($).catch(() => {})
+    await readBoard($, true).catch(() => {})
 
     return next(e)
   })
@@ -208,13 +229,14 @@ export const register: Register = on => {
       // The summary may have lost the posts: let Claude read those that still hold again.
       await update($, told, () => null)
       readAt = 0
+      askedAt = 0
     }
 
     return done
   })
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    if (e.agentId === undefined) await readBoard($).catch(() => {})
+    if (e.agentId === undefined) await readBoard($, false).catch(() => {})
     const heavy = await findHeavy(e.command, () => isShortOnMemory($))
     const now = heavy === null || isSkipped(e.command) ? undefined : await look($)
     const isUp = now !== null
@@ -249,10 +271,28 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const live = (await read($, queue))?.jobs.filter(isLive) ?? []
+    const now = await read($, queue)
+    const live = now?.jobs.filter(isLive) ?? []
+    const night = now?.night ?? { passed: 0, failed: [] }
+    const { Box, Button, Text } = $.ui.resolve(e)
+    if (!e.props.hasSurvey && night.passed + night.failed.length > 0) {
+      const seen = async () => {
+        await macq($, 'night', '--seen')
+        await refresh($)
+      }
+
+      return (
+        <Box gap="sm">
+          <Text wrap="truncate">
+            Night shift: {night.passed} passed{night.failed.length > 0 ? `, ${night.failed.length} failed (${night.failed.join(', ')})` : ''}
+          </Text>
+          <Button key="show" label="Show" dimColor onPress={async () => $.ui.open(pane(now))} />
+          <Button key="seen" label="OK" dimColor onPress={seen} />
+        </Box>
+      )
+    }
     if (e.props.hasSurvey || live.length === 0) return next(e)
 
-    const { Box, Button, Text } = $.ui.resolve(e)
     const running = live.filter(job => job.state === 'RUNNING')
     const waiting = live.length - running.length
     const first = running[0] ?? live[0]!
@@ -300,7 +340,7 @@ export const register: Register = on => {
       <Box flexDirection="column" marginBottom={isLive(job) ? 1 : 0}>
         <Box gap="sm">
           <Text bold={job.state === 'RUNNING'} dimColor={!isLive(job)} wrap="truncate">
-            {job.id ?? '-'} {job.name}
+            {job.id ?? '-'} {job.name}{job.on === null ? '' : ` on ${job.on}`}{job.tonight && isLive(job) ? ', tonight' : ''}
           </Text>
           <Text dimColor>
             {job.state === 'PENDING' ? 'waiting' : job.state.toLowerCase()} {job.time}{job.when === '' ? '' : `, ${job.when}`}
@@ -333,6 +373,7 @@ export const register: Register = on => {
         <Text dimColor>
           {now.cpu.used}/{now.cpu.of} cpu · {now.memory.used}/{now.memory.of} GB · Mac has {now.freeGb} GB free, pressure {now.pressure}
         </Text>
+        <Text dimColor>This Mac {now.mac}.</Text>
         {now.notes > 0 && (
           <Text dimColor>
             {now.notes} {now.notes === 1 ? 'note' : 'notes'} from sessions about the queue. To read: macq notes
@@ -358,6 +399,20 @@ export const register: Register = on => {
           {live.length === 0 && <Text dimColor>Nothing running or waiting.</Text>}
           {live.map(row)}
         </Box>
+        {now.clusters.map(cluster => (
+          <Box flexDirection="column" marginTop={1}>
+            <Text dimColor>
+              {cluster.name}, {cluster.at}{cluster.error !== null ? `: no answer (${cluster.error})` : cluster.jobs.length === 0 ? ': nothing else of yours' : ''}
+            </Text>
+            {cluster.jobs.slice(0, 8).map(one => (
+              <Text dimColor wrap="truncate">
+                {'  '}{one.name}{one.n > 1 ? ` x${one.n}` : ''} {one.state.toLowerCase()}
+                {one.reason === '' ? '' : `, ${one.reason}`}{one.state === 'RUNNING' ? `, ${one.left} left` : ''}
+              </Text>
+            ))}
+            {cluster.jobs.length > 8 && <Text dimColor>  and {cluster.jobs.length - 8} more</Text>}
+          </Box>
+        ))}
         {done.length > 0 && <Box flexDirection="column" marginTop={1}>{done.map(row)}</Box>}
         {shown !== null && (
           <Box flexDirection="column" marginTop={1}>

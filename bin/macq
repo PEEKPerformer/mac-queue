@@ -2,13 +2,16 @@
 """macq: a Slurm-style job queue for this Mac.
 
     macq submit [-p PROFILE] [--mem GB] [--cpu N] [--time 2h] [--after ID] [-n NAME]
-                [--priority 0-100 --why REASON] -- COMMAND
+                [--priority 0-100 --why REASON] [--tonight]
+                [--on MACHINE [--gpu] [--send PATH] [--bring PATH]] -- COMMAND
+    macq where [-p PROFILE] [--gpu] -- COMMAND     when each machine would start and finish it
     macq queue                what is running, waiting (and why), and recently finished
     macq wait ID [ID ...]     block until done, print the end of the log, exit with the job's code
     macq log ID [-n LINES]    output so far
     macq cancel ID [ID ...]   stop a job, or take it out of the queue
     macq move ID --priority N --why REASON     change a waiting job's place, anyone's
     macq move ID --first      put it before everything else that waits (you, not an agent)
+    macq night [--seen]       how last night's --tonight jobs went
     macq resume               start the queue again after a restart paused it
     macq blocks               which commands the mod refused, and which were skipped past it
     macq post TEXT --for 2h [--project]     tell the other sessions something about this Mac, or this project, for a while
@@ -37,7 +40,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parent / "lib"))
+if "MACQ_ROOT" in os.environ:       # inside a job on another machine, HEAVYQ_DIR is that machine's ledger
+    os.environ["HEAVYQ_DIR"] = os.environ["MACQ_ROOT"]
+elif os.environ.get("MACQ_ON"):
+    os.environ.pop("HEAVYQ_DIR", None)
 import forecast  # noqa: E402
+import gates  # noqa: E402
+import machines  # noqa: E402
 
 GROUP = "macq"
 MAX_WAIT = 7 * 86400
@@ -47,10 +56,14 @@ POLL = 2
 os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"      # an app's PATH lacks these
 
 
-def heavy():
+def heavy(on=None):
+    """The scheduler, for this Mac or with the ledger and budget of another machine."""
     loader = SourceFileLoader("heavy", str(HERE / "heavy"))
     mod = module_from_spec(spec_from_loader("heavy", loader))
     loader.exec_module(mod)
+    if on:
+        mod.ROOT, mod.CAP_CPU, mod.CAP_MEM = mod.ROOT / "machines" / on.name, on.cpu, on.mem
+        mod.pressure, mod.free_gb, mod.compressed = lambda: 1, lambda: 1e6, lambda: 0
     return mod
 
 
@@ -142,30 +155,55 @@ def submit(a):
     h = heavy()
     cpu, mem, locks = h.PROFILES[a.profile]
     cpu, mem = a.cpu or min(cpu, h.CAP_CPU), a.mem or min(mem, h.CAP_MEM)
-    if mem > h.CAP_MEM or cpu > h.CAP_CPU:
-        sys.exit(f"macq: {cpu} cpu / {mem:g} GB is more than this Mac gives jobs ({h.CAP_CPU} cpu / {h.CAP_MEM:g} GB). "
+    on = the_machine(a.on)
+    if on:
+        cpu, mem = a.cpu or h.PROFILES[a.profile][0], a.mem or h.PROFILES[a.profile][1]
+        locks = ["gpu"] if a.gpu and not on.slurm else []
+        if a.gpu and not on.gpu:
+            sys.exit(f"macq: {on.name} has no GPU for jobs")
+        if on.slurm and a.tonight:
+            sys.exit("macq: --tonight is for machines of your own; a cluster has its own queue")
+    elif a.gpu or a.send or a.bring:
+        sys.exit("macq: --gpu, --send and --bring go with --on MACHINE")
+    most = (on.cpu, on.mem) if on else (h.CAP_CPU, h.CAP_MEM)
+    if not (on and on.slurm) and (cpu > most[0] or mem > most[1]):
+        sys.exit(f"macq: {cpu} cpu / {mem:g} GB is more than {on.name if on else 'this Mac'} gives jobs ({most[0]} cpu / {most[1]:g} GB). "
                  "Make the job smaller or run it on another machine.")
     if a.priority is not None and not a.why and not caller()["user"]:
         sys.exit("macq: say why with --why, so the other sessions can judge it against their own jobs")
     priority = 50 if a.priority is None else a.priority
     groups, tasks = snapshot()
     if GROUP not in groups:
-        pueue("group", "add", GROUP, "--parallel", "50")     # heavy does the limiting, not pueue
+        pueue("group", "add", GROUP, "--parallel", "50", check=False)     # another session may be adding it too; heavy does the limiting, not pueue
     for i in a.after or []:
         if i not in tasks:
             sys.exit(f"macq: no job {i} to wait for")
     name = a.name or Path(words[0].split()[0]).name
     key = secrets.token_hex(4)
-    keep(h, key, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
+    bundle = None
+    if a.send:
+        bundle = record(h, key).with_suffix(".tgz")
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            count, size = machines.pack(a.send, Path.cwd(), bundle)
+        except ValueError as e:
+            sys.exit(f"macq: {e}")
+        print(f"packed {count} file{'s' * (count != 1)}, {size / 2**20:.1f} MB")
+    limit = a.time or (2 * 3600 if on and on.slurm else 12 * 3600)
+    if on:
+        keep(h, key, on=on.name, gpu=a.gpu, bring=a.bring or [], bundle=str(bundle) if bundle else None, limit=limit, name=name)
+    keep(h, key, tonight=a.tonight, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
          cpu=cpu, mem=mem, locks=locks, like=forecast.likes(command, name, Path.cwd()))
     inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", a.profile, "--cpu", str(cpu),
-                        "--mem", f"{mem:g}", "--time", str(a.time), "--", command])
+                        "--mem", f"{mem:g}", "--time", str(limit), "--", command])
     args = ["add", "-p", "-g", GROUP, "-l", name]
     for i in a.after or []:
         args += ["--after", str(i)]
     job = pueue(*args, "--", inner).strip()
-    print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB, limit {span(a.time)}), priority {priority}")
-    line = [r for r in states()[3] if r["state"] == "PENDING"]
+    print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB{', GPU' if a.gpu else ''}, limit {span(limit)}), priority {priority}{f', on {on.name}' if on else ''}")
+    if a.tonight and not on:
+        print(f"This Mac {gates.stays_on()[0]}.")
+    line = [r for r in states()[3] if r["state"] == "PENDING" and r["on"] == (on.name if on else None)]
     at = next((n for n, r in enumerate(line) if str(r["id"]) == job), None)
     if at is not None:
         for word, rows in (("waits behind", line[:at]), ("goes ahead of", line[at + 1:])):
@@ -178,6 +216,15 @@ def submit(a):
     print(f"macq wait {job}   (run this in the background to be told when it ends)")
 
 
+def the_machine(name):
+    known = machines.every()
+    if name in (None, "mac"):
+        return None
+    if name not in known:
+        sys.exit(f"macq: no machine {name}. " + (f"There is {', '.join(known)}." if known else f"Describe it in {machines.config_path()}; see the README."))
+    return known[name]
+
+
 def brief(r):
     name = r["name"] if r["id"] is None else f"{r['id']} {r['name']}"
     return f"{name} (priority {r['priority']}{': ' + r['why'] if r['why'] else ''})"
@@ -188,23 +235,31 @@ def states():
     h = heavy()
     groups, tasks = snapshot()
     paused = groups.get(GROUP, {}).get("status") == "Paused"
-    with h.locked():
-        ledger = h.load()
-        why = {j["id"]: h.blocked_by(j, ledger) for j in ledger if j["state"] == "wait"}
-    by_key = {key_of(j["cmd"]): j for j in ledger if key_of(j["cmd"])}
+    known_machines = machines.every()
+    schedulers = {None: h, **{name: heavy(m) for name, m in known_machines.items()}}
+    ledgers, why, by_key = {}, {}, {}
+    for on, one in schedulers.items():
+        with one.locked():
+            ledgers[on] = one.load()
+            why.update({(on, j["id"]): j["held"] if j["state"] == "held" else one.blocked_by(j, ledgers[on]) for j in ledgers[on] if j["state"] != "run"})
+        by_key.update({key_of(j["cmd"]): j for j in ledgers[on] if key_of(j["cmd"])})
+    ledger = ledgers[None]
     now, rows, past = datetime.now(timezone.utc), [], history()
 
     def add(i, name, state, detail, sec, known={}, order=0, after=()):
         rows.append({"needs": {"id": i if i is not None else f"heavy {known['id']}", "cpu": known.get("cpu", 1), "mem": known.get("mem", 1),
-                               "locks": known.get("locks", []), "after": after, "takes": forecast.usual(past, known.get("like", []))},
-                     "id": i, "name": name or "", "state": state, "detail": detail, "sec": sec, "order": order,
+                               "locks": known.get("locks", []), "after": after, "takes": forecast.usual(past, known.get("like", []), known.get("on") or "mac")},
+                     "on": known.get("on"), "tonight": bool(known.get("tonight")), "ended": known.get("ended"), "id": i, "name": name or "", "state": state, "detail": detail, "sec": sec, "order": order,
                      "priority": known.get("priority", 50), "why": known.get("why", ""),
-                     "sender": known.get("sender") or {}, "moved": known.get("moved")})
+                     "sender": known.get("sender") or {}, "moved": known.get("moved"), "key": known.get("key")})
 
     for i, t in sorted(tasks.items()):
         (kind, info), = t["status"].items() if isinstance(t["status"], dict) else [(t["status"], {})]
         key = key_of(t["command"])
-        job, known = by_key.pop(key, None), about(h, key)
+        job, known = by_key.pop(key, None), {**about(h, key), "key": key}
+        on = known.get("on")
+        if on in known_machines and known_machines[on].slurm:
+            known.update(cpu=1, mem=0)          # a cluster's budget counts jobs
         start, end = when(info.get("start")), when(info.get("end"))
         ran = ((end or now) - start).total_seconds() if start else 0
         if kind == "Done":
@@ -215,13 +270,23 @@ def states():
             else:
                 state = {124: "TIMEOUT", 137: "KILLED"}.get(code, "FAILED")
             detail = [f"exit {code}"] if code else []
+            if "ran" in known:
+                ran = known["ran"]
             if "peak" in known:
-                ran, detail = known["ran"], detail + [f"peak {known['peak']:.1f} of {known['asked']:g} GB"]
+                detail.append(f"peak {known['peak']:.1f} of {known['asked']:g} GB")
+            if known.get("brought"):
+                detail.append(f"results in {known['brought']}")
             add(i, t["label"], state, ", ".join(detail), ran, known)
+        elif kind == "Running" and job and job["state"] == "run" and on:
+            there = known.get("there", "sending it")
+            if there == "running" or "since" in known:
+                add(i, t["label"], "RUNNING", f"on {on}" + ("" if there == "running" else f", {there}"), time.time() - known.get("since", job["since"]), known)
+            else:
+                add(i, t["label"], "PENDING", f"on {on}: {there}", time.time() - job["since"], known)
         elif kind == "Running" and job and job["state"] == "run":
             add(i, t["label"], "RUNNING", f"{job['cpu']} cpu, {job['mem']:g} GB", time.time() - job["since"], known)
         elif kind == "Running":
-            add(i, t["label"], "PENDING", (job and why.get(job["id"])) or "starting", ran, known,
+            add(i, t["label"], "PENDING", (job and why.get((on, job["id"]))) or "starting", ran, known,
                 job["ticket"] if job else h.ticket(known.get("priority", 50), known.get("sent") or time.time_ns()))
         else:
             deps = [d for d in t["dependencies"] if d in tasks and "Done" not in tasks[d]["status"]]
@@ -233,18 +298,22 @@ def states():
         if not key_of(j["cmd"]):
             running = j["state"] == "run"
             add(None, Path(j["cwd"]).name[:18] + " (heavy)", "RUNNING" if running else "PENDING",
-                why.get(j["id"]) or f"{j['cpu']} cpu, {j['mem']:g} GB", time.time() - j["since"], j, 0 if running else j["ticket"])
+                why.get((None, j["id"])) or f"{j['cpu']} cpu, {j['mem']:g} GB", time.time() - j["since"], j, 0 if running else j["ticket"])
     rank = {"RUNNING": 0, "PENDING": 1}
     rows.sort(key=lambda r: (rank.get(r["state"], 2), r["order"] if r["state"] == "PENDING" else 0))
-    foretell(h, rows, paused)
+    held = {(on, key_of(j["cmd"])) for on, jobs in ledgers.items() for j in jobs if j["state"] == "held"}
+    for r in rows:
+        r["held"] = (r["on"], r["key"]) in held
+    for on, one in schedulers.items():
+        foretell(one, [r for r in rows if r["on"] == on], paused, known_machines.get(on))
     return h, ledger, paused, rows
 
 
-def foretell(h, rows, paused):
+def foretell(h, rows, paused, machine=None):
     """Adds `when` to each row: what earlier runs say about how long is left, or when it starts. Empty if they say nothing."""
     running = [{**r["needs"], "left": forecast.left(r["needs"]["takes"], r["sec"])} for r in rows if r["state"] == "RUNNING"]
-    waiting = [r["needs"] for r in rows if r["state"] == "PENDING"]
-    begins = {} if paused else forecast.starts(running, waiting, h.CAP_CPU, h.CAP_MEM)
+    waiting = [r["needs"] for r in rows if r["state"] == "PENDING" and not r["held"]]
+    begins = {} if paused or machine and machine.slurm else forecast.starts(running, waiting, h.CAP_CPU, h.CAP_MEM)
     for r in rows:
         takes, begin, said = r["needs"]["takes"], begins.get(r["needs"]["id"]), []
         if r["state"] == "RUNNING" and takes:
@@ -290,9 +359,12 @@ def queue(a):
     done = [r for r in rows if r not in live]
     shown = live + (done if a.all else done[-5:])
     if a.json:
-        keys = ("id", "name", "state", "detail", "when", "priority", "why", "sender", "moved")
+        keys = ("id", "name", "state", "detail", "when", "on", "tonight", "priority", "why", "sender", "moved")
         print(json.dumps({
-            "isPaused": paused, "notes": len(open_notes()),
+            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()),
+            "clusters": [{"name": m.name, "error": v["error"], "at": clock(v["at"]), "jobs": [{**g, "id": str(g["id"])} for g in v["groups"]]}
+                         for m, v in cluster_views(wait=False)],
+            "night": last_night(rows), "notes": len(open_notes()),
             "board": [{"n": p["n"], "until": clock(p["until"]), "text": p["text"], "from": "you" if p["by"]["user"] else p["by"]["from"]}
                       for p in board_now()], "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
@@ -303,6 +375,7 @@ def queue(a):
           f"   Mac: {h.free_gb():.1f} GB free, pressure {word}, {h.compressed():.0%} compressed")
     if paused:
         print("QUEUE PAUSED (pueue does this after a restart). To start it: macq resume")
+    print(f"This Mac {gates.stays_on()[0]}.")
     for p in for_here(board_now()):
         print(f"BOARD {shown_post(p)}")
     if shown:
@@ -315,6 +388,113 @@ def queue(a):
         if r in live and r["moved"]:
             m = r["moved"]
             print(f"{'':54}moved from {m['was']} by {'the user' if m['by']['user'] else m['by']['from']}{': ' + m['why'] if m['why'] else ''}")
+    for m, view in cluster_views(wait=True):
+        jobs = [g for g in view["groups"] if g["state"] in ("RUNNING", "COMPLETING")] + [g for g in view["groups"] if g["state"] not in ("RUNNING", "COMPLETING")]
+        print(f"{m.name}: " + (f"no answer ({view['error']})" if view["error"] else "nothing of yours besides macq's jobs" if not jobs else ""))
+        for g in jobs[:12]:
+            count = f" x{g['n']}" if g["n"] > 1 else ""
+            print(f"      {m.name}:{g['id']} {g['name']}{count}  {g['state'].lower()}{', ' + g['reason'] if g['reason'] else ''}"
+                  f"{', ' + g['left'] + ' left' if g['state'] == 'RUNNING' else ''}")
+        if len(jobs) > 12:
+            print(f"      and {len(jobs) - 12} more")
+
+
+def cluster_views(wait):
+    """What the user has on each cluster besides macq's own jobs. Without `wait` it shows what is known and asks in the background."""
+    for m in machines.every().values():
+        if not m.slurm:
+            continue
+        path = machines.ROOT / "machines" / f"{m.name}-view.json"
+        try:
+            kept = json.loads(path.read_text())
+        except (OSError, ValueError):
+            kept = None
+        if wait:
+            view = m.all_mine()
+            at = json.loads(path.read_text())["at"]
+        else:
+            if kept is None or time.time() - kept["at"] > 60:
+                subprocess.Popen([str(HERE / "macq"), "_look", m.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            if kept is None:
+                continue
+            view, at = kept["value"], kept["at"]
+        yield m, {"error": view["error"], "at": at, "groups": [g for g in machines.summary(view) if not g["name"].startswith("macq-")]}
+
+
+def _look(a):
+    the_machine(a.name).all_mine()
+
+
+def last_night(rows):
+    """The --tonight jobs that ended since the user last looked."""
+    try:
+        seen = json.loads(saved("night-seen.json").read_text())["at"]
+    except (OSError, ValueError):
+        seen = 0
+    ended = [r for r in rows if r["tonight"] and r["state"] not in ("RUNNING", "PENDING") and (r["ended"] or 0) > max(seen, time.time() - 86400)]
+    return {"passed": sum(r["state"] == "COMPLETED" for r in ended), "failed": [r["name"] for r in ended if r["state"] != "COMPLETED"]}
+
+
+def night(a):
+    if a.seen:
+        path = saved("night-seen.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"at": time.time()}))
+        return
+    rows = [r for r in states()[3] if r["tonight"]]
+    waiting = [r for r in rows if r["state"] in ("RUNNING", "PENDING")]
+    ended = [r for r in rows if r not in waiting and (r["ended"] or 0) > time.time() - 86400]
+    if not rows:
+        return print("no jobs for the night")
+    for r in ended:
+        print(f"{r['state']:9}  {r['id']:>4} {r['name']:24}  {span(r['sec']):>7}  {r['detail']}")
+    if waiting:
+        print(f"{len(waiting)} for tonight: {', '.join(r['name'] for r in waiting)}\nThis Mac {gates.stays_on()[0]}.")
+
+
+def where(a):
+    """For a job not sent yet: when each machine would start it and be done."""
+    words = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not words:
+        sys.exit("macq: which command?")
+    command, h, past = words[0] if len(words) == 1 else shlex.join(words), heavy(), history()
+    cpu, mem, locks = h.PROFILES[a.profile]
+    cpu, mem = a.cpu or cpu, a.mem or mem
+    like = forecast.likes(command, a.name or "", Path.cwd())[: 2 if a.name else 1]
+    rows, all_there = states()[3], machines.every()
+    for name, m in {"mac": None, **all_there}.items():
+        takes, gpu = forecast.usual(past, like, name), a.gpu and name != "mac"
+        if a.gpu and m and not m.gpu:
+            continue
+        said, begin = [], None
+        if m and m.slurm:
+            try:
+                begin = m.when(cpu, mem, gpu, a.time or 7200)
+            except machines.Unreachable as e:
+                print(f"{name:6} {e}")
+                continue
+        else:
+            one = heavy(m) if m else h
+            if cpu > one.CAP_CPU or mem > one.CAP_MEM:
+                print(f"{name:6} too big for it ({one.CAP_CPU} cpu, {one.CAP_MEM:g} GB)")
+                continue
+            hold = gates.for_machine(name, 50, False) if m else gates.for_mac(50, False)
+            here = [r for r in rows if r["on"] == (name if m else None)]
+            new = {"id": "new", "cpu": cpu, "mem": mem, "locks": (["gpu"] if gpu else []) if m else locks, "after": (), "takes": takes}
+            running = [{**r["needs"], "left": forecast.left(r["needs"]["takes"], r["sec"])} for r in here if r["state"] == "RUNNING"]
+            begin = forecast.starts(running, [r["needs"] for r in here if r["state"] == "PENDING" and not r["held"]] + [new], one.CAP_CPU, one.CAP_MEM).get("new")
+            if hold:
+                said.append(f"waits {hold}")
+                begin = None
+        if not said:
+            said.append("nobody can say when it starts" if begin is None else "starts at once" if begin < 5 else f"starts in about {forecast.roughly(begin)}{' (SLURM guesses)' if m and m.slurm else ''}")
+        said.append(f"takes about {forecast.roughly(takes[0])}" if takes else "never ran there")
+        if takes and begin is not None:
+            said.append(f"done in about {forecast.roughly(begin + takes[0])}")
+        print(f"{name:6} {', '.join(said)}{f'   [{m.about}]' if m and m.about else ''}")
+    if all_there:
+        print("Files have to travel: another machine pays off for long jobs, not for quick ones.")
 
 
 def tail(i, lines):
@@ -335,7 +515,30 @@ def log(a):
     print(tail(a.id, a.lines))
 
 
+def wait_there(name, remote):
+    """Waits for a SLURM job macq did not send, asking at most once a minute for everybody together."""
+    m = the_machine(name)
+    if m is None or not m.slurm or not re.fullmatch(r"\d+(_\d+)?", remote):
+        sys.exit(f"macq: {name}:{remote} is not a job on a cluster")
+    while True:
+        view = m.all_mine()
+        if not view["error"] and not any(remote in (j[0], j[2]) for j in view["jobs"]):
+            break
+        time.sleep(20)
+    said = m.bash(f"sacct -X -n -P -j {remote} -o JobID,JobName,State,Elapsed,ExitCode | head -20").stdout.strip()
+    print(said or f"SLURM knows nothing of {remote}")
+    return 0 if said and all(line.split("|")[2] == "COMPLETED" for line in said.splitlines()) else 1
+
+
 def wait(a):
+    there = [i for i in a.ids if ":" in i]
+    codes = [wait_there(*i.split(":", 1)) for i in there]
+    if len(there) == len(a.ids):
+        sys.exit(max(codes))
+    try:
+        a.ids = [int(i) for i in a.ids if i not in there]
+    except ValueError:
+        sys.exit("macq: a job is a number, or CLUSTER:NUMBER for one that macq did not send")
     known(a.ids)
     pueue("wait", "-q", *map(str, a.ids), check=False)
     rows, worst = {r["id"]: r for r in states()[3]}, 0
@@ -507,9 +710,9 @@ def board(a):
     if a.json:
         slim = lambda posts: [{"n": p["n"], "at": clock(p["at"]), "until": clock(p["until"]), "text": p["text"], "by": p["by"],
                                "isProject": bool(p["project"])} for p in posts]
-        return print(json.dumps({"posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
-    posts = for_here(board_now())
-    print("\n".join(map(shown_post, posts)) or "nothing on the board")
+        return print(json.dumps({"mac": gates.stays_on()[0], "macState": gates.stays_on()[1], "posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
+    print(f"This Mac {gates.stays_on()[0]}.")
+    print("\n".join(map(shown_post, for_here(board_now()))) or "Nothing is posted.")
 
 
 def resume(_):
@@ -522,10 +725,22 @@ def resume(_):
 def _run(a):
     """What pueue starts: wait for room in the shared budget, then run the command under _guard."""
     known = about(heavy(), a.key)           # read now: it may have been moved while it waited in pueue
+    if known.get("tonight"):
+        os.environ["MACQ_TONIGHT"] = "1"
+        subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())])        # on power, do not doze off before the night
+    inner = [str(HERE / "macq"), "_guard", "--key", a.key, "--mem", f"{a.mem:g}", "--", *a.cmd[-1:]]
+    if known.get("on"):
+        on = the_machine(known["on"])
+        if "HEAVYQ_DIR" in os.environ:
+            os.environ["MACQ_ROOT"] = os.environ["HEAVYQ_DIR"]
+        os.environ.update(MACQ_ON=on.name, HEAVYQ_DIR=str(heavy(on).ROOT), HEAVYQ_CPU=str(on.cpu), HEAVYQ_MEM=str(on.mem),
+                          HEAVYQ_FREE="1000000", HEAVYQ_PRESSURE="1", HEAVYQ_COMPRESSED="0")
+        inner[1] = "_remote"
+        a.profile, a.cpu, a.mem = "ml" if known.get("gpu") else "light", 1 if on.slurm else a.cpu, 0.01 if on.slurm else a.mem
+        a.time = MAX_WAIT if on.slurm else a.time
     os.environ.pop("HEAVYQ_JOB", None)      # set if this was submitted from inside another job
     os.execv(HERE / "heavy", ["heavy", "run", "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
-                              "--priority", str(known.get("priority", 50)), "--sent", str(known.get("sent", 0)), "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--",
-                              str(HERE / "macq"), "_guard", "--key", a.key, "--mem", f"{a.mem:g}", "--", *a.cmd[-1:]])
+                              "--priority", str(known.get("priority", 50)), "--sent", str(known.get("sent", 0)), "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--", *inner])
 
 
 libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
@@ -598,6 +813,7 @@ def _guard(a):
     try:
         ran = time.time() - began
         with h.locked():
+            keep(h, a.key, ended=time.time())
             keep(h, a.key, ran=ran, peak=peak / 2**30, asked=a.mem)
             if code == 0 and not stop["why"]:           # one that failed says nothing about how long it takes
                 write_down("history.jsonl", {"at": int(began), "like": about(h, a.key).get("like", []), "ran": round(ran, 1),
@@ -615,6 +831,85 @@ def _guard(a):
     sys.exit(code if code >= 0 else 128 - code)
 
 
+def _remote(a):
+    """Runs a job on another machine: sends it, follows its log, brings the results back. Stopping this stops the job there."""
+    h, parent = heavy(), os.getppid()
+    os.environ.pop("MACQ_TONIGHT", None)
+    known = about(h, a.key)
+    on, began, offset, remote, stop = the_machine(known["on"]), time.time(), 0, None, []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(143))
+    note_down = lambda **new: keep(h, a.key, **new)
+
+    def patiently(what, *args, **kw):
+        """Tries again while the machine cannot be reached, so a closed lid or a lost network costs nothing but time."""
+        told = False
+        while True:
+            try:
+                return what(*args, **kw)
+            except machines.Unreachable as e:
+                if stop or os.getppid() != parent or time.time() - began > MAX_WAIT:
+                    raise
+                if not told:
+                    print(f"macq: {e}; trying again", flush=True)
+                    note_down(there=f"no answer: {e}"[:120])
+                told = True
+                time.sleep(15)
+
+    code, ran = 1, 0
+    try:
+        bundle = known.get("bundle")
+        remote = patiently(on.start, a.key, a.cmd[-1], bundle=bundle, cpu=known["cpu"], mem=known["mem"], gpu=known.get("gpu"),
+                           seconds=known["limit"], name=known["name"])
+        if bundle:
+            Path(bundle).unlink(missing_ok=True)
+        note_down(remote=remote, there="sent")
+        print(f"macq: on {on.name}{' as job ' + remote if on.slurm else ''}", flush=True)
+        while True:
+            if os.getppid() != parent and not stop:
+                stop.append(143)
+            if stop:
+                on.stop(a.key, remote)
+                code = stop[0]
+                print("macq: stopped there too", flush=True)
+                break
+            state, there, ran, text, offset = patiently(on.look, a.key, remote, offset)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            if state == "running" and about(h, a.key).get("there") != "running":
+                note_down(there="running", since=about(h, a.key).get("since") or time.time())
+            elif state not in ("running", "ended", "lost"):
+                note_down(there=state)
+            if state == "ended":
+                code = there
+                break
+            if state == "lost":
+                said = on.verdict(remote) if on.slurm else ""
+                code = 124 if "TIMEOUT" in said else 137 if "OUT_OF_ME" in said else 1
+                print(f"macq: it stopped without finishing. {'SLURM says: ' + said if said else on.name + ' may have restarted.'}", flush=True)
+                break
+            young = time.time() - began < 60
+            for _ in range((5 if young else 20) if not on.slurm else (10 if young else 30)):
+                if stop or os.getppid() != parent:
+                    break
+                time.sleep(1)
+        if code == 0 and known.get("bring"):
+            into = Path("macq-results") / f"{known['name']}-{a.key}".replace("/", "_")
+            patiently(on.bring, a.key, known["bring"], into)
+            note_down(brought=str(into))
+            print(f"macq: results in {into.resolve()}", flush=True)
+        if code == 0 or stop:
+            on.clean(a.key)
+        else:
+            print(f"macq: its files stay in {on.dir}/{a.key} on {on.name} for a week", flush=True)
+    except (machines.Unreachable, RuntimeError) as e:
+        code = code or 1
+        print(f"macq: {e}", flush=True)
+    note_down(ended=time.time(), ran=ran)
+    if code == 0:
+        write_down("history.jsonl", {"at": int(began), "like": known.get("like", []), "ran": ran, "on": on.name})
+    sys.exit(code)
+
+
 def points(text):
     if not text.isdigit() or int(text) > 100:
         raise argparse.ArgumentTypeError("use a whole number from 0 to 100; 50 is normal")
@@ -630,12 +925,32 @@ def main():
     s.add_argument("-n", "--name")
     s.add_argument("--mem", type=float, help="GB")
     s.add_argument("--cpu", type=int)
-    s.add_argument("--time", type=seconds, default="12h", help="longest it may run, like 90s, 30m, 2h")
+    s.add_argument("--time", type=seconds, help="longest it may run, like 90s, 30m, 2h (default 12h, on a cluster 2h)")
+    s.add_argument("--on", metavar="MACHINE", help="where to run it, if not on this Mac")
+    s.add_argument("--gpu", action="store_true", help="it needs the GPU of that machine")
+    s.add_argument("--send", action="append", metavar="PATH", help="a file or folder it needs there, from this folder")
+    s.add_argument("--bring", action="append", metavar="PATH", help="what to bring back when it succeeds")
+    s.add_argument("--tonight", action="store_true", help="run it at night, once the user is away")
     s.add_argument("--after", type=int, action="append", metavar="ID", help="start once this job succeeds")
     s.add_argument("--priority", type=points, metavar="0-100", help="higher starts first; 50 is normal")
     s.add_argument("--why", help="who needs it and by when, in one line")
     s.add_argument("cmd", nargs=argparse.REMAINDER)
     s.set_defaults(fn=submit)
+    s = sub.add_parser("where")
+    s.add_argument("-p", "--profile", choices=profiles, default="light")
+    s.add_argument("-n", "--name")
+    s.add_argument("--mem", type=float)
+    s.add_argument("--cpu", type=int)
+    s.add_argument("--gpu", action="store_true")
+    s.add_argument("--time", type=seconds)
+    s.add_argument("cmd", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=where)
+    s = sub.add_parser("night")
+    s.add_argument("--seen", action="store_true")
+    s.set_defaults(fn=night)
+    s = sub.add_parser("_look")
+    s.add_argument("name")
+    s.set_defaults(fn=_look)
     s = sub.add_parser("move")
     s.add_argument("id", type=int)
     s.add_argument("--priority", type=points, metavar="0-100")
@@ -648,7 +963,7 @@ def main():
     s.set_defaults(fn=queue)
     for name, fn, n in (("wait", wait, 20), ("log", log, 40)):
         s = sub.add_parser(name)
-        s.add_argument("ids" if name == "wait" else "id", type=int, **({"nargs": "+"} if name == "wait" else {}))
+        s.add_argument("ids" if name == "wait" else "id", type=str if name == "wait" else int, **({"nargs": "+"} if name == "wait" else {}))
         s.add_argument("-n", "--lines", type=int, default=n, help="0 for all of it" if name == "log" else None)
         s.set_defaults(fn=fn)
     s = sub.add_parser("cancel")
@@ -675,7 +990,7 @@ def main():
     s.add_argument("--done", type=int, metavar="N")
     s.set_defaults(fn=notes)
     sub.add_parser("_note").set_defaults(fn=_note)
-    for name, fn in (("_run", _run), ("_guard", _guard)):
+    for name, fn in (("_run", _run), ("_guard", _guard), ("_remote", _remote)):
         s = sub.add_parser(name)
         s.add_argument("--key")
         s.add_argument("--mem", type=float)

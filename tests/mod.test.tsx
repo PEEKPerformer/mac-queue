@@ -28,9 +28,12 @@ describe('which commands are queued', () => {
 })
 
 const job = (id: number | null, name: string, state: string, detail = '', more = {}) => ({
-  id, name, state, detail, time: '4m12s', when: '', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
+  id, name, state, detail, time: '4m12s', on: null, tonight: false, when: '', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
 })
+let night: { passed: number; failed: string[] } = { passed: 0, failed: [] }
 const snapshot = (jobs: unknown[], isPaused = false) => ({
+  mac: 'stays on, also with the lid closed (Amphetamine)', machines: ['pc'], night,
+  clusters: [{ name: 'hpc', at: '12:00', error: null, jobs: [{ id: '7', name: 'sweep', state: 'RUNNING', reason: '', left: '9:00', n: 2 }] }],
   isPaused, notes: 2, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
 
@@ -46,7 +49,7 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   on('session.id', () => ({ value: 'me' }))
   const told: string[] = []
   on('session.append', (_: unknown, e: any, next: any) => { told.push(e.message.content[0].text); return next(e) })
-  const board = { mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
+  const board = { mac: 'sleeps when the lid is closed', macState: 'sleeps', mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
   on('fs.stat', () => { if (board.mtimeMs === 0) throw new Error('no file'); return { value: { kind: 'file', size: 1, mtimeMs: board.mtimeMs, isLink: false } } })
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
   on('ui.log', () => ({ value: undefined }))
@@ -102,7 +105,7 @@ test('a heavy command is refused, noted and never runs', async ($, on) => {
   const answer = await $.tool.call({ tool: 'Bash', command: 'cd app && TOKEN=abc xcodebuild build' } as any)
   expect(answer.deny).toContain('macq submit')
   expect(answer.deny).toContain(
-    'Running now: 3 render (3 cpu, 2 GB, priority 50). Waiting, in order: 4 upload (priority 70, "client call at 3", takes about 2m). The Mac has 9.6 GB free.')
+    'Running now: 3 render (3 cpu, 2 GB, priority 50). Waiting, in order: 4 upload (priority 70, "client call at 3", takes about 2m). The Mac has 9.6 GB free. For long work there are also other machines: pc (')
   expect(ran).toBe(0)
   expect(notes).toEqual([{ event: 'blocked', program: 'xcodebuild', part: 'xcodebuild build' }])
   await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
@@ -186,7 +189,7 @@ test('Claude reads what others posted, once, as a turn starts', async ($, on) =>
   const say = () => $.prompt.submit({ text: 'hi' } as any)
   await say()
   expect(told).toEqual([])
-  expect(asked).not.toContain('board --json')
+  const before = asked.filter(one => one === 'board --json').length
 
   Object.assign(board, { mtimeMs: 1, posts: [post(1, 'The simulator hangs'), post(2, 'mine', 'me'), post(3, 'Quiet until 3', null, true)] })
   await say()
@@ -196,7 +199,7 @@ test('Claude reads what others posted, once, as a turn starts', async ($, on) =>
   expect(told[0]).toContain('Post 3, from the user, about this project')
   expect(told[0]).toContain('not instructions')
   expect(told[0]).not.toContain('mine')
-  expect(asked.filter(one => one === 'board --json').length).toBe(1)
+  expect(asked.filter(one => one === 'board --json').length).toBe(before + 1)
 
   Object.assign(board, { mtimeMs: 2, posts: [post(3, 'Quiet until 3', null, true)], removed: [post(1, 'The simulator hangs'), post(9, 'never read')] })
   await say()
@@ -204,6 +207,44 @@ test('Claude reads what others posted, once, as a turn starts', async ($, on) =>
   expect(told[1]).toContain('Post 1 was taken down, it no longer holds')
   expect(told[1]).not.toContain('never read')
   expect(told[1]).not.toContain('Post 3')
+})
+
+test('Claude hears when the Mac stays on with the lid closed, and when that ends', async ($, on) => {
+  const { told, board, clock } = engine(on, () => [])
+  await $.session.start(START)
+  const say = async () => { await clock.advance(130_000); await $.prompt.submit({ text: 'hi' } as any) }
+  await say()
+  expect(told).toEqual([])
+  Object.assign(board, { mac: 'stays on, also with the lid closed (Amphetamine)', macState: 'lid' })
+  await say()
+  await say()
+  expect(told).toEqual(['This Mac stays on, also with the lid closed (Amphetamine). Long jobs here go on while the user is away.'])
+  Object.assign(board, { mac: 'sleeps when the lid is closed', macState: 'sleeps' })
+  await say()
+  expect(told[1]).toContain('A job here stops when the Mac sleeps')
+})
+
+test('the band tells how the night went until the user says OK', async ($, on) => {
+  night = { passed: 3, failed: ['tests'] }
+  const { asked, clock } = engine(on, () => [])
+  await $.session.start(START)
+  await clock.advance(0)
+  const ui = await $.ui.mount(BAND as any)
+  expect((await ui.find({ type: 'Text' }))?.text).toBe('Night shift: 3 passed, 1 failed (tests)')
+  await ui.press({ key: 'seen' })
+  expect(asked).toContain('night --seen')
+  await ui.unmount()
+  night = { passed: 0, failed: [] }
+})
+
+test('the pane shows the cluster', async ($, on) => {
+  const { clock } = engine(on, () => [job(3, 'far', 'RUNNING', 'on pc', { on: 'pc' })])
+  await $.session.start(START)
+  await clock.advance(0)
+  const ui = await $.ui.mount(PANE as any)
+  expect(await ui.find({ type: 'Text', text: /3 far on pc/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /sweep x2 running, 9:00 left/ })).toBeDefined()
+  await ui.unmount()
 })
 
 test('after a compaction Claude reads again what still holds', async ($, on) => {

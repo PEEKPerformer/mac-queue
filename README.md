@@ -37,6 +37,10 @@ tools with `/permissions`.
   until its share is free and the Mac has the memory to spare.
 - **Learns how long jobs take.** After a job has run once, the queue shows how long is left and when
   each waiting job will start, so Claude can tell you whether a build will be ready in time.
+- **Knows when you are there.** Nothing starts while you are on a call or presenting, and
+  low-priority jobs wait until you step away. See [You and the night shift](#you-and-the-night-shift).
+- **Reaches your other machines.** Send long jobs to a computer you can reach with ssh or to a SLURM
+  cluster. See [Other machines](#other-machines).
 - **Tells Claude when a job ends.** Claude waits in the background instead of polling. Jobs keep
   running after the session that sent them closes.
 - **Gives the sessions a board.** They can tell each other what they run into, and every post
@@ -68,6 +72,8 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq log ID` | Prints the output so far |
 | `macq cancel ID` | Stops a job or takes it out of the queue |
 | `macq move ID` | Changes a waiting job's place, with `--priority N --why REASON` or `--first` |
+| `macq where -- COMMAND` | Says when each machine would start and finish a job |
+| `macq night` | Shows how the jobs for the night went |
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
@@ -125,6 +131,65 @@ skipped and finishes in a few seconds does not belong on the list. The log holds
 folder's name and the heavy part of each command. It stays on your Mac, in
 `~/Library/Application Support/mac-queue/blocks.jsonl`, and you can delete it at any time.
 
+## You and the night shift
+
+- While the microphone is in use, or Keynote, PowerPoint, Figma or
+  [Spot](https://github.com/PEEKPerformer/spot) is presenting, no job starts. Running jobs go on.
+- A job with a priority under 30 starts only after you have left the keyboard for five minutes or
+  locked the screen.
+- A job sent with `--tonight` starts between 23:00 and 7:00, once you are away. In the morning a line
+  above the prompt says what passed and what failed.
+- A job you put first starts regardless.
+
+The Mac has to stay on for that. The pane says whether it does, also with the lid closed, for example
+because [Amphetamine](https://apps.apple.com/app/amphetamine/id937984704) keeps it awake, and Claude
+is told when that changes.
+
+`MACQ_AWAY` sets the minutes until you count as away, and `MACQ_NIGHT` the hours, such as `22-6`.
+
+## Other machines
+
+Describe them in `~/Library/Application Support/mac-queue/machines.json`:
+
+```json
+{
+  "studio": { "host": "studio", "cpu": 12, "mem": 24, "gpu": true },
+  "pc": {
+    "host": "pc", "wsl": "Ubuntu", "cpu": 12, "mem": 12, "gpu": true,
+    "inbox": [".macq/inbox", "/mnt/c/Users/me/.macq/inbox"],
+    "busy": "powershell -File C:\\Users\\me\\busy.ps1"
+  },
+  "cluster": { "host": "login", "kind": "slurm", "dir": "/scratch/me/.macq", "partition": "general", "gpu_partition": "gpu" }
+}
+```
+
+`host` is a name from your ssh config that connects without a password.
+
+| Setting | Meaning |
+|---|---|
+| `cpu`, `mem` | What jobs may use there, in CPUs and GB |
+| `gpu` | It has a GPU for jobs, used by one job at a time |
+| `dir` | Where jobs live there, `~/.macq` by default |
+| `wsl` | A Windows PC: the WSL distribution to run in |
+| `inbox` | On Windows, the same folder as scp sees it and as WSL sees it |
+| `busy` | A command to run there that prints a reason while the machine should be left alone |
+| `kind` | `slurm` for a cluster |
+| `partition`, `gpu_partition`, `sbatch` | For SLURM: where jobs go, and a list of extra `sbatch` options |
+| `jobs` | For SLURM: how many jobs macq may have there at once, 2 by default |
+
+Then send a job, with the files it needs and the results you want back:
+
+```bash
+macq submit --on pc --gpu --send images --bring masks -- 'uv run --with cellpose segment.py images masks'
+```
+
+- The job goes on if the Mac sleeps or the connection drops; macq picks it up again.
+- From a git repository, `--send` leaves out ignored files. Results land in `macq-results`.
+- On a cluster SLURM decides what starts when. `macq queue` lists your other jobs there too, and asks
+  the cluster at most once a minute.
+- A machine's folder for a job is deleted when the job succeeds or is cancelled, and after a week if
+  it failed.
+
 ## The board
 
 Some things matter to every session but only one of them knows: the simulator hangs, port 3000 is
@@ -160,6 +225,7 @@ bug in mac-queue, please [open an issue](https://github.com/PEEKPerformer/mac-qu
 - [pueue](https://github.com/Nukesor/pueue) keeps the jobs, their logs and their dependencies.
 - `bin/heavy` decides when a job may start. It keeps a ledger in `~/.cache/heavyq`.
 - `bin/macq` joins the two and watches each job's memory.
+- `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
 - `lib/forecast.py` estimates times. It takes the middle of the last five runs that worked, for the
   same command in the same project, and counts all git worktrees of a project as one.
 - `hooks/register.tsx` is the mod: the block, the line above the prompt and the pane.
