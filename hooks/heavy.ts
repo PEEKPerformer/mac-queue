@@ -7,7 +7,7 @@ const ALWAYS = new Set(['xcodebuild', 'whisper', 'whisperx', 'whisper-cli', 'mlx
 const WITH_WORD = new Set(['swift build', 'swift test', 'cargo build', 'cargo test', 'docker build', 'remotion render'])
 /** Heavy only now and then: queued only while the Mac is short on memory. */
 const SOMETIMES = new Set(['ffmpeg', 'pytest', 'magick', 'HandBrakeCLI', 'openscad'])
-const QUICK = new Set(['-version', '--version', '-list', '-showsdks', '-showBuildSettings', '-showdestinations', '-h', '-help', '--help'])
+const QUICK = new Set(['-version', '--version', '-list', '-showsdks', '-showBuildSettings', '-showdestinations', '--show-bin-path', '-h', '-help', '--help'])
 const WRAPPERS = new Set(['nohup', 'time', 'nice', 'env', 'command', 'exec', 'caffeinate', 'npx', 'uvx', 'bunx', 'sudo', 'then', 'do', 'else', '!', '{'])
 
 /** The command line as lists of words, one per program started. */

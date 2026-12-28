@@ -14,7 +14,7 @@ const QUEUED = [
 const FREE = [
   'grep -r whisper .', "ssh home 'whisper a.wav'", 'xcodebuild -version', 'echo xcodebuild', 'git log', 'whisper --help',
   "macq submit -p build -- 'xcodebuild build'", 'tools/heavy run -p build -- xcodebuild build',
-  "cat > x.sh <<'EOF'\nxcodebuild build\nEOF", 'swift --version', 'ffmpeg -i a b', 'pytest -q', "echo 'unclosed", '',
+  "cat > x.sh <<'EOF'\nxcodebuild build\nEOF", 'swift --version', 'swift build --show-bin-path', 'ffmpeg -i a b', 'pytest -q', "echo 'unclosed", '',
   'git commit -m "xcodebuild; whisper"',
 ]
 
