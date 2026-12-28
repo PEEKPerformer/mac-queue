@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -143,6 +143,28 @@ gates)
   ok "once" "$($MACQ night --seen; $MACQ queue --json | jq -c .night)" '{"passed":0,"failed":\[\]}'
   ok "it says whether the Mac stays on" "$($MACQ board; MACQ_PMSET='SleepDisabled 0' $MACQ board)" "stays on, also with the lid closed*sleeps when the lid is closed"
   $MACQ cancel $c $low $n >/dev/null ;;
+record)
+  export HEAVYQ_CPU=1
+  a=$(sub -n first --mem 0.1 -- sleep 3); sleep 1; b=$(sub -n second --mem 0.1 -- 'exit 2'); $MACQ move $b --priority 60 >/dev/null; $MACQ wait $a $b >/dev/null
+  E=$D/q/events-$(date +%Y-%m).jsonl
+  ok "every step of a job is on record" "$(jq -r .e $E | tr '\n' ' ')" "sent*started*sent*moved*ended*started*ended"
+  ok "with what it waited for" "$(jq -c 'select(.e=="started") | .waits' $E | tail -1)" "*budget*"
+  ok "and how it ended" "$(jq -c 'select(.e=="ended") | [.code, .on]' $E | tail -1)" "*2,*mac*"
+  ok "one session looks at the Mac for all" "$($MACQ _sample; $MACQ _sample; $MACQ _sample; cat $D/q/samples-*.jsonl | wc -l)" "1"
+  ok "a look has what a crash needs" "$(jq -c '[.free>0, .disk>0, (.top|length)>0, .boot>0]' $D/q/samples-*.jsonl)" "*true,true,true,true*"
+  jq -c '.boot -= 9999 | .top={"culprit":9}' $D/q/samples-*.jsonl > $D/x; cat $D/x >> $(ls $D/q/samples-*.jsonl); touch -t 202601010000 $D/q/sampled; $MACQ _sample
+  ok "a restart is noticed, with the last look before it" "$($MACQ stats)" "*estart*culprit 9 GB*"
+  ok "stats sum it up" "$($MACQ stats)" "*2 sent*1 passed, 1 did not*Waiting*budget*"
+  ok "health is well" "$($MACQ health; echo code=$?)" "All of it works*code=0"
+  $MACQ off >/dev/null; ok "and says what is not" "$($MACQ health; echo code=$?; $MACQ on)" "switched off*code=1*on"
+  print 'not json' >> $E; ok "a torn line does no harm" "$($MACQ stats | head -1)" "THE LAST 7 DAYS"
+  # What a crash of the Mac can leave behind: empty and torn files, everywhere at once.
+  mkdir -p $D/q/{jobs,macq,machines}; : > $D/q/jobs/123.json; echo '{"id' > $D/q/jobs/124.json; : > $D/q/snapshot.json; echo '{broken' > $D/q/machines.json
+  for f in board notes blocks history; do print '{"n": 1, "te\nnull' >> $D/q/$f.jsonl; done; for f in $D/q/macq/*.json; do : > $f; done; : > $D/q/night-seen.json
+  c=$(sub -n after --mem 0.1 -- echo alive); ok "after a crash the queue still works" "$($MACQ wait $c; $MACQ queue; $MACQ queue --json | jq -r .pressure; $MACQ board; $MACQ notes; $MACQ blocks; $MACQ night; echo code=$?)" "COMPLETED*alive*normal*code=0"
+  ok "and health says what is broken" "$($MACQ health)" "machines.json cannot be read"
+  ok "without errors of its own" "$(grep -c '"e": "error"' $E)" "0"
+  ok "only you can read it" "$(stat -f %Lp $E)" "600" ;;
 times)
   export HEAVYQ_CPU=1
   first=$(sub -n nap --mem 0.1 -- sleep 6); short=$(sub -n short --mem 0.1 -- sleep 3); bad=$(sub -n bad --mem 0.1 -- 'sleep 1; exit 1')

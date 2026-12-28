@@ -76,6 +76,9 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq night` | Shows how the jobs for the night went |
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
+| `macq stats` | Sums up the last days: jobs, waiting, what the mod costs, how the Mac fared |
+| `macq health` | Says whether everything works; exits with 1 if not |
+| `macq off`, `macq on` | Has every session stand aside at once, or join in again |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
 | `macq board` | Lists what is posted; `--remove N` takes a post down |
 | `macq note TEXT` | Leaves a note about the queue itself, for whoever looks after it |
@@ -219,6 +222,33 @@ quick command was refused, an estimate was far off, a message made no sense. The
 
 Notes stay on your Mac, in `~/Library/Application Support/mac-queue/notes.jsonl`. If one describes a
 bug in mac-queue, please [open an issue](https://github.com/PEEKPerformer/mac-queue/issues) with it.
+
+## If something goes wrong
+
+The mod sees every prompt and every shell command in every session, so it is built to get out of
+the way:
+
+- If one of its checks fails or hangs, the command runs as if the mod were not there. A check gets
+  four seconds at most.
+- After three failures or slow answers in ten minutes, a session stands aside for ten minutes and
+  tells you.
+- `macq off` stops it in all open sessions at once. Queued jobs go on.
+- After a crash of the Mac it throws away files that were cut off and goes on with the rest.
+
+## What it records
+
+`macq stats` reads two kinds of files in `~/Library/Application Support/mac-queue`. They never leave
+your Mac.
+
+- **Events**, kept for a year: each job sent, started, moved and ended, with what it waited for, the
+  time and memory it took; refused and skipped commands by program; errors of the queue itself; and
+  how many milliseconds the mod added to your prompts and commands.
+- **Samples**, kept for 60 days: once a minute while a Claude session is open, the free and
+  compressed memory, swap, disk, load, battery, the largest programs and the running jobs. If the Mac
+  crashes, `macq stats` shows the last sample before it.
+
+Names of jobs, folders and programs are recorded, and the reasons sessions give. Commands are not,
+apart from the heavy part of a refused one in `blocks.jsonl`.
 
 ## How it works
 

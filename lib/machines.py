@@ -25,7 +25,7 @@ def config_path():
 def every():
     try:
         return {name: Machine(name, **about) for name, about in json.loads(config_path().read_text()).items()}
-    except FileNotFoundError:
+    except (OSError, ValueError, TypeError):        # macq health says what is wrong with it; the Mac's own queue goes on
         return {}
 
 

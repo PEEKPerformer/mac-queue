@@ -13,6 +13,9 @@
     macq move ID --first      put it before everything else that waits (you, not an agent)
     macq night [--seen]       how last night's --tonight jobs went
     macq resume               start the queue again after a restart paused it
+    macq stats [--days 7]     what the queue did, what it cost, and how the Mac fared
+    macq health               whether all of it works; exits with 1 if not
+    macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
     macq post TEXT --for 2h [--project]     tell the other sessions something about this Mac, or this project, for a while
     macq board [--remove N]   what sessions have posted that still holds
@@ -31,7 +34,7 @@ macOS has no hard memory limits, so each job is watched instead: it is killed
 if it passes what it asked for while the Mac is short on memory, or passes twice
 what it asked for at any time.
 """
-import argparse, ctypes, json, os, re, secrets, shlex, signal, subprocess, sys, time
+import argparse, ctypes, fcntl, json, os, re, secrets, shlex, shutil, signal, subprocess, sys, time, traceback
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -44,6 +47,7 @@ if "MACQ_ROOT" in os.environ:       # inside a job on another machine, HEAVYQ_DI
     os.environ["HEAVYQ_DIR"] = os.environ["MACQ_ROOT"]
 elif os.environ.get("MACQ_ON"):
     os.environ.pop("HEAVYQ_DIR", None)
+import events  # noqa: E402
 import forecast  # noqa: E402
 import gates  # noqa: E402
 import machines  # noqa: E402
@@ -69,7 +73,9 @@ def heavy(on=None):
 
 def pueue(*args, check=True):
     try:
-        r = subprocess.run(["pueue", "--color", "never", *args], capture_output=True, text=True)
+        r = subprocess.run(["pueue", "--color", "never", *args], capture_output=True, text=True, timeout=None if args[0] == "wait" else 15)
+    except subprocess.TimeoutExpired:
+        sys.exit("macq: pueue hangs. Run the command directly this once, and tell the user: brew services restart pueue")
     except FileNotFoundError:
         sys.exit("macq: pueue is not installed. Run: brew install pueue")
     if check and r.returncode:
@@ -117,7 +123,8 @@ def record(h, key):
 def about(h, key):
     """What is kept on a job: priority, reason, who sent it, who moved it, and in the end what it used."""
     try:
-        return json.loads(record(h, key).read_text())
+        known = json.loads(record(h, key).read_text())
+        return known if isinstance(known, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -200,6 +207,8 @@ def submit(a):
     for i in a.after or []:
         args += ["--after", str(i)]
     job = pueue(*args, "--", inner).strip()
+    events.log("sent", key=key, id=int(job), name=name, on=on.name if on else "mac", cpu=cpu, mem=mem, gpu=a.gpu or None, priority=priority,
+               why=one_line(a.why) or None, tonight=a.tonight or None, folder=Path.cwd().name, session=caller()["session"])
     print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB{', GPU' if a.gpu else ''}, limit {span(limit)}), priority {priority}{f', on {on.name}' if on else ''}")
     if a.tonight and not on:
         print(f"This Mac {gates.stays_on()[0]}.")
@@ -342,9 +351,16 @@ def write_down(name, line):
 
 def read_back(name):
     try:
-        return [json.loads(line) for line in saved(name).read_text().splitlines()]
+        text = saved(name).read_text(errors="replace")
     except FileNotFoundError:
         return []
+    found = []
+    for line in text.splitlines():
+        try:
+            found.append(json.loads(line))
+        except ValueError:          # cut off when the Mac went down
+            pass
+    return [line for line in found if isinstance(line, dict)]
 
 
 def history():
@@ -359,8 +375,9 @@ def queue(a):
     done = [r for r in rows if r not in live]
     shown = live + (done if a.all else done[-5:])
     if a.json:
+        snapshot = h.ROOT / "snapshot.json"
         keys = ("id", "name", "state", "detail", "when", "on", "tonight", "priority", "why", "sender", "moved")
-        print(json.dumps({
+        text = json.dumps({
             "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()),
             "clusters": [{"name": m.name, "error": v["error"], "at": clock(v["at"]), "jobs": [{**g, "id": str(g["id"])} for g in v["groups"]]}
                          for m, v in cluster_views(wait=False)],
@@ -369,7 +386,11 @@ def queue(a):
                       for p in board_now()], "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
             "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
-            "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]}))
+            "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]})
+        tmp = snapshot.with_suffix(f".{os.getpid()}")
+        tmp.write_text(text)
+        tmp.replace(snapshot)               # the other sessions read this instead of asking again
+        print(text)
         return
     print(f"in use {sum(j['cpu'] for j in run)}/{h.CAP_CPU} cpu, {sum(j['mem'] for j in run):g}/{h.CAP_MEM:g} GB"
           f"   Mac: {h.free_gb():.1f} GB free, pressure {word}, {h.compressed():.0%} compressed")
@@ -559,9 +580,11 @@ def cancel(a):
         if "Done" in status:
             print(f"job {i} had already finished")
         elif "Running" in status or "Paused" in status:
+            events.log("cancelled", key=key_of(tasks[i]["command"]), by="user" if caller()["user"] else caller()["session"])
             pueue("kill", str(i))           # _guard sees its parent go and stops the command
             print(f"job {i} cancelled")
         else:
+            events.log("cancelled", key=key_of(tasks[i]["command"]), by="user" if caller()["user"] else caller()["session"])
             pueue("remove", str(i))
             print(f"job {i} removed from the queue")
 
@@ -590,6 +613,7 @@ def move(a):
         if job:
             job.update(priority=priority, ticket=h.ticket(priority, job["sent"]))
             h.save(job)
+    events.log("moved", key=key, was=now.get("priority", 50), priority=priority, by="user" if by["user"] else by["session"], why=one_line(a.why) or None)
     print(f"job {a.id} moved to {'the front' if a.first else f'priority {priority}'}")
 
 
@@ -598,6 +622,7 @@ def _note(_):
     line = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "folder": Path.cwd().name,
             **{k: d[k] for k in ("event", "program", "part", "seconds") if d.get(k) is not None}}
     write_down("blocks.jsonl", line)
+    events.log("block", what=d.get("event"), program=d.get("program"), seconds=d.get("seconds"), folder=Path.cwd().name)
 
 
 def blocks(a):
@@ -634,6 +659,7 @@ def note(a):
             sys.exit(f"macq: no job {a.job}")
         line["job"] = f"{a.job} {row['name']}, {row['state']}, priority {row['priority']}, {row['detail'] or 'no detail'}"
     write_down("notes.jsonl", line)
+    events.log("note", n=n)
     print(f"note {n} kept. Nobody answers here, so carry on with your work.")
 
 
@@ -672,6 +698,7 @@ def post(a):
     n = max((line.get("n", 0) for line in read_back("board.jsonl")), default=0) + 1
     write_down("board.jsonl", {"n": n, "at": now, "until": now + a.time, "text": text, "by": caller(),
                                "project": forecast.project(Path.cwd())[0] if a.project else None})
+    events.log("post", n=n, hours=round(a.time / 3600, 1), project=a.project or None)
     print(f"post {n} is up until {clock(now + a.time)}, for {'sessions in this project' if a.project else 'every session on this Mac'}. "
           f"If it stops being true sooner: macq board --remove {n}")
 
@@ -713,6 +740,155 @@ def board(a):
         return print(json.dumps({"mac": gates.stays_on()[0], "macState": gates.stays_on()[1], "posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
     print(f"This Mac {gates.stays_on()[0]}.")
     print("\n".join(map(shown_post, for_here(board_now()))) or "Nothing is posted.")
+
+
+def switch(a):
+    path = saved("off")
+    if a.command == "off":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        print("Off for every session, from their next command on: nothing is refused, nothing is told. Queued jobs go on.\nBack on: macq on")
+    else:
+        path.unlink(missing_ok=True)
+        print("on")
+    events.log("switch", to=a.command, by="user" if caller()["user"] else caller()["session"])
+
+
+def _event(_):
+    d = json.load(sys.stdin)
+    events.log(d.pop("e"), **d)
+
+
+def _sample(_):
+    h = heavy()
+
+    def running():
+        with h.locked():
+            return [{"name": Path(j["cwd"]).name, "mem": j["mem"], "queued": bool(key_of(j["cmd"]))} for j in h.load() if j["state"] == "run"]
+    if events.take_sample(running) == "new day":
+        tidy()
+
+
+def tidy():
+    """Once a day: old records, jobs that ended over a week ago, and what sending files left behind."""
+    events.forget()
+    root, week = heavy().ROOT / "macq", time.time() - 7 * 86400
+    for path in root.glob("*") if root.exists() else []:
+        if re.fullmatch(r"[0-9a-f]{8}\.(json|tgz)", path.name) and path.stat().st_mtime < time.time() - 30 * 86400:
+            path.unlink()
+    old = [str(i) for i, t in snapshot()[1].items() if "Done" in t["status"] and (when(t["status"]["Done"]["end"]) or datetime.now(timezone.utc)).timestamp() < week]
+    if old:
+        pueue("remove", *old, check=False)
+        events.log("tidied", jobs=len(old))
+
+
+def problems():
+    """Everything that is wrong right now, in words."""
+    found = []
+    try:
+        r = subprocess.run(["pueue", "status", "--json"], capture_output=True, text=True, timeout=10)
+        if r.returncode:
+            found.append("pueue does not answer, so nothing is queued: brew services start pueue")
+    except FileNotFoundError:
+        found.append("pueue is not installed: brew install pueue")
+    except subprocess.TimeoutExpired:
+        found.append("pueue hangs: brew services restart pueue")
+    lock = heavy().ROOT / "lock"
+    if lock.exists():
+        with open(lock) as f:
+            for _ in range(20):
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.25)
+            else:
+                found.append("something has held the queue's lock for 5 seconds; no job can start")
+    if saved("off").exists():
+        found.append("it is switched off: macq on")
+    if shutil.disk_usage(Path.home()).free < 10e9:
+        found.append("under 10 GB of disk left; no job starts below that")
+    try:
+        json.loads(machines.config_path().read_text())
+    except FileNotFoundError:
+        pass
+    except ValueError as e:
+        found.append(f"machines.json cannot be read, so there are no other machines: {e}")
+    day = events.read("events", 1)
+    errors, trips = [e for e in day if e["e"] == "error"], [e for e in day if e["e"] == "tripped"]
+    if errors:
+        found.append(f"{len(errors)} errors in the last day, the last in {errors[-1].get('where')}: {errors[-1].get('what')}")
+    if trips:
+        found.append(f"the mod stood aside {len(trips)} times in the last day, last because {trips[-1].get('why')}")
+    return found
+
+
+def health(_):
+    found = problems()
+    last = events.last_sample()
+    print("\n".join(f"- {p}" for p in found) or "All of it works.")
+    if last:
+        print(f"Last look at the Mac: {clock(last['t'])}, {last['free']} GB free, {last['disk']} GB of disk, {last['claude']} Claude processes.")
+    sys.exit(1 if found else 0)
+
+
+def stats(a):
+    seen, looks = events.read("events", a.days), events.read("samples", a.days)
+    of = lambda kind: [e for e in seen if e["e"] == kind]
+    middle = lambda xs: sorted(xs)[len(xs) // 2] if xs else 0
+    if not seen and not looks:
+        return print("nothing recorded yet")
+    print(f"THE LAST {a.days} DAYS\n")
+    found = problems()
+    print("Health    " + ("all of it works" if not found else "; ".join(found)))
+    cost = of("cost")
+    calls, prompts = sum(c["calls"] for c in cost), sum(c["prompts"] for c in cost)
+    if calls or prompts:
+        print(f"Cost      {calls} commands checked, {sum(c['callMs'] for c in cost) / max(1, calls):.0f} ms added to each (worst {max(c['callMax'] for c in cost)} ms); "
+              f"{prompts} prompts, {sum(c['promptMs'] for c in cost) / max(1, prompts):.0f} ms each (worst {max(c['promptMax'] for c in cost)} ms)")
+    print(f"Trouble   {len(of('error'))} errors, stood aside {len(of('tripped'))} times, {len(of('slow'))} slow answers")
+    sent, ended, start = of("sent"), of("ended"), of("started")
+    if sent:
+        good = sum(e["code"] == 0 for e in ended)
+        killed = [e for e in ended if e["code"] == 137]
+        where_to = {}
+        for e in sent:
+            where_to[e["on"]] = where_to.get(e["on"], 0) + 1
+        print(f"\nJobs      {len(sent)} sent ({', '.join(f'{n} to {m}' for m, n in where_to.items())}), {good} passed, {len(ended) - good} did not, "
+              f"{len(killed)} killed over memory, {len(of('moved'))} moved")
+        waits = [e.get("waited") or 0 for e in start]
+        print(f"Waiting   {span(middle(waits))} typically, {span(max(waits, default=0))} at most")
+        total = {}
+        for e in start:
+            for reason, secs in (e.get("waits") or {}).items():
+                total[reason] = total.get(reason, 0) + secs
+        for reason, secs in sorted(total.items(), key=lambda kv: -kv[1])[:5]:
+            print(f"          {span(secs):>7} {reason}")
+        spare = [e["asked"] - e["peak"] for e in ended if e.get("peak") and e["code"] == 0]
+        if spare:
+            print(f"Memory    jobs asked for {middle(spare):.1f} GB more than they used, typically")
+    block = {}
+    for e in of("block"):
+        block.setdefault(e["program"], {}).setdefault(e["what"], []).append(e.get("seconds") or 0)
+    if block:
+        print("\nRefused   " + ", ".join(f"{p} {len(k.get('blocked', []))}x{', skipped ' + str(len(k['skipped'])) + 'x' if 'skipped' in k else ''}" for p, k in block.items()))
+    print(f"Talking   {len(of('post'))} posts, {len(of('note'))} notes")
+    if looks:
+        tight = [s for s in looks if s["pressure"] >= 2]
+        low = min(looks, key=lambda s: s["free"])
+        print(f"\nThe Mac   watched for {span(len(looks) * 60)}; under memory pressure for {span(len(tight) * 60)}; "
+              f"least free memory {low['free']} GB ({datetime.fromtimestamp(low['t']):%a %H:%M}), least disk {min(s['disk'] for s in looks)} GB, up to {max(s['claude'] for s in looks)} Claude processes")
+        most = {}
+        for s in tight or looks:
+            for name, size in s["top"].items():
+                most[name] = most.get(name, 0) + size
+        print(f"          largest {'under pressure' if tight else 'users'}: " + ", ".join(f"{n} {v / len(tight or looks):.1f} GB" for n, v in sorted(most.items(), key=lambda kv: -kv[1])[:5]))
+    for e in of("restart"):
+        s = e["last"]
+        print(f"\n{'CRASH' if e['crashed'] else 'Restart'}   {datetime.fromtimestamp(e['last_seen']):%a %d %b %H:%M}. The last look, at most a minute or two before: pressure {s['pressure']}, {s['free']} GB free, "
+              f"{s['compressed']:.0%} compressed, {s['swap']} GB swap, load {s['load']}, {s['claude']} Claude processes\n          "
+              + ", ".join(f"{n} {v} GB" for n, v in s["top"].items()) + (f"\n          jobs: {', '.join(j['name'] for j in s['jobs'])}" if s["jobs"] else "\n          no jobs were running"))
+    print(f"\nRecords in {events.FOLDER}")
 
 
 def resume(_):
@@ -769,12 +945,25 @@ def family(me):
     return found - {me}
 
 
+def started(h, key, on):
+    """Notes how long the job waited and for what, as bin/heavy counted it."""
+    try:
+        ledger = Path(os.environ["HEAVYQ_JOB"] + ".json")
+        folder = h.ROOT / "machines" / on / "jobs" if on != "mac" else h.ROOT / "jobs"
+        waits = json.loads((folder / ledger).read_text()).get("waits")
+    except (OSError, ValueError, KeyError):
+        waits = None
+    sent = about(h, key).get("sent")
+    events.log("started", key=key, on=on, waited=round(time.time() - sent / 1e9) if sent else None, waits=waits or None)
+
+
 def _guard(a):
     h, me, parent = heavy(), os.getpid(), os.getppid()
     if os.getpgrp() != me:
         os.setpgrp()
     stop = {"why": None, "code": 0, "at": 0}
     limit, peak, began = a.mem * 2**30, 0, time.time()
+    started(h, a.key, "mac")
 
     def halt(why, code):
         if stop["why"] is None:
@@ -820,6 +1009,8 @@ def _guard(a):
                                              "peak": round(peak / 2**30, 2)})
     except OSError:
         pass
+    events.log("ended", key=a.key, on="mac", code=stop["code"] if stop["why"] else code, ran=round(time.time() - began, 1),
+               peak=round(peak / 2**30, 2), asked=a.mem, stopped=stop["why"])
     if stop["why"]:
         for pid in family(me):              # anything that outlived the shell
             try:
@@ -838,6 +1029,7 @@ def _remote(a):
     known = about(h, a.key)
     on, began, offset, remote, stop = the_machine(known["on"]), time.time(), 0, None, []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(143))
+    started(h, a.key, on.name)
     note_down = lambda **new: keep(h, a.key, **new)
 
     def patiently(what, *args, **kw):
@@ -905,6 +1097,7 @@ def _remote(a):
         code = code or 1
         print(f"macq: {e}", flush=True)
     note_down(ended=time.time(), ran=ran)
+    events.log("ended", key=a.key, name=known.get("name"), on=on.name, code=code, ran=ran, stopped="cancelled" if stop else None)
     if code == 0:
         write_down("history.jsonl", {"at": int(began), "like": known.get("like", []), "ran": ran, "on": on.name})
     sys.exit(code)
@@ -918,7 +1111,7 @@ def points(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(required=True, metavar="COMMAND")
+    sub = p.add_subparsers(required=True, metavar="COMMAND", dest="command")
     profiles = ["light", "build", "sim", "test", "ml"]
     s = sub.add_parser("submit")
     s.add_argument("-p", "--profile", choices=profiles, default="light")
@@ -970,6 +1163,13 @@ def main():
     s.add_argument("ids", type=int, nargs="+")
     s.set_defaults(fn=cancel)
     sub.add_parser("resume").set_defaults(fn=resume)
+    for name in ("off", "on"):
+        sub.add_parser(name).set_defaults(fn=switch)
+    for name, fn in (("health", health), ("_event", _event), ("_sample", _sample)):
+        sub.add_parser(name).set_defaults(fn=fn)
+    s = sub.add_parser("stats")
+    s.add_argument("--days", type=int, default=7)
+    s.set_defaults(fn=stats)
     s = sub.add_parser("blocks")
     s.add_argument("-n", "--lines", type=int, default=15)
     s.set_defaults(fn=blocks)
@@ -1001,7 +1201,16 @@ def main():
         s.add_argument("cmd", nargs=argparse.REMAINDER)
         s.set_defaults(fn=fn)
     a = p.parse_args()
-    a.fn(a)
+    began = time.time()
+    try:
+        a.fn(a)
+    except Exception as e:
+        frames = [f"{Path(f.filename).name}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__)][-4:]
+        events.log("error", where=a.command, what=f"{type(e).__name__}: {e}"[:300], at=" ".join(frames))
+        raise
+    finally:
+        if time.time() - began > 3 and a.command not in ("wait", "_run", "_guard", "_remote", "where", "_look", "_sample"):
+            events.log("slow", where=a.command, seconds=round(time.time() - began, 1))
 
 
 if __name__ == "__main__":

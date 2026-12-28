@@ -103,7 +103,12 @@ def load():
     """Every live job in queue order. A dead wrapper's orphan is killed here."""
     jobs = []
     for p in sorted((ROOT / "jobs").glob("*.json")):
-        job = json.loads(p.read_text())
+        try:
+            job = json.loads(p.read_text())
+            job["pid"], job["born"], job["ticket"]
+        except (ValueError, KeyError, TypeError):       # a crash of the Mac can leave a file empty
+            p.unlink(missing_ok=True)
+            continue
         if born(job["pid"]) == job["born"]:
             jobs.append(job)
         else:
@@ -202,7 +207,7 @@ def run(a):
 
     with locked():
         save(me)
-    start, said, child = time.time(), None, None
+    start, said, child, waits = time.time(), None, None, {}
     while child is None:
         waited = time.time() - start
         held = gate(me) if gate else None         # outside the lock: it may have to ask another machine
@@ -220,12 +225,13 @@ def run(a):
                 except OSError as e:
                     drop(me)
                     sys.exit(f"heavy: {e}")
-                me.update(state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
+                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
                 save(me)
                 break
         if why.split(" (")[0] != said:
             said = why.split(" (")[0]
             print(f"heavy: waiting on {why}", file=sys.stderr, flush=True)
+        waits[said] = waits.get(said, 0) + time.time() - start - waited + 1       # this look and the second of sleep
         if waited > a.max_wait:
             with locked():
                 drop(me)

@@ -1,0 +1,133 @@
+"""The record of what the queue did and what the Mac went through. Local files, one JSON object a line, never sent anywhere.
+
+events-2026-12.jsonl      jobs, refusals, moves, posts, errors, what the mod costs
+samples-2026-12-28.jsonl  the Mac once a minute while a Claude session is open: memory, disk, load, who uses it
+"""
+import ctypes
+import fcntl
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+import gates
+from machines import ROOT, TEST
+
+FOLDER = Path(TEST) if TEST else Path.home() / "Library/Application Support/mac-queue"
+EVERY_S = 55
+KEEP_DAYS = {"events": 365, "samples": 60}
+
+
+def _append(name, line, must_last=False):
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    fd = os.open(FOLDER / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (json.dumps(line) + "\n").encode())
+        if must_last:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)          # the minute before a crash is the one worth having
+    finally:
+        os.close(fd)
+
+
+def log(kind, **facts):
+    """Never raises: a full disk must not stop a job."""
+    try:
+        now = time.time()
+        _append(f"events-{datetime.fromtimestamp(now):%Y-%m}.jsonl", {"t": round(now, 1), "e": kind, **{k: v for k, v in facts.items() if v is not None}})
+    except Exception:
+        pass
+
+
+def read(kind, days):
+    since, found = time.time() - days * 86400, []
+    for path in sorted(FOLDER.glob(f"{kind}-*.jsonl")):
+        if path.stat().st_mtime < since:
+            continue
+        for line in path.read_text(errors="replace").splitlines():
+            try:
+                one = json.loads(line)
+            except ValueError:              # cut off by a crash
+                continue
+            if one.get("t", 0) >= since:
+                found.append(one)
+    return found
+
+
+# ---------------------------------------------------------------- the Mac, once a minute
+
+def _sysctl(*names):
+    return subprocess.run(["/usr/sbin/sysctl", "-n", *names], capture_output=True, text=True, timeout=10).stdout.strip().split("\n")
+
+
+def users():
+    """GB by program, the largest first, and how many Claude processes there are."""
+    libproc, buf = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.create_string_buffer(1024)
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,rss=,comm="], capture_output=True, text=True, timeout=10).stdout
+    use, claude = {}, 0
+    for line in out.splitlines():
+        pid, rss, comm = line.split(None, 2)
+        name = os.path.basename(comm.strip())[:40]
+        claude += name == "claude"
+        mine = libproc.proc_pid_rusage(int(pid), 0, buf) == 0          # others' processes only tell their resident size
+        use[name] = use.get(name, 0) + (int.from_bytes(buf.raw[72:80], "little") if mine else int(rss) * 1024)
+    top = sorted(use.items(), key=lambda kv: -kv[1])[:8]
+    return {name: round(size / 2**30, 2) for name, size in top if size > 2**27}, claude
+
+
+def sample(running):
+    level, free, used, limit, size, swap, load, boot = _sysctl(
+        "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level", "vm.compressor.pages_compressed",
+        "vm.compressor.pages_compressed_limit", "hw.memsize", "vm.swapusage", "vm.loadavg", "kern.boottime")
+    top, claude = users()
+    disk, battery = os.statvfs(Path.home()), re.search(r"(\d+)%; (\w+)", subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout)
+    swapped = re.search(r"used = ([\d.]+)M", swap)
+    return {
+        "t": round(time.time(), 1), "boot": int(re.search(r"sec = (\d+)", boot)[1]), "pressure": int(level),
+        "free": round(int(free) / 100 * int(size) / 2**30, 1), "compressed": round(int(used) / max(1, int(limit)), 3),
+        "swap": round(float(swapped[1]) / 1024, 1) if swapped else 0, "disk": round(disk.f_bavail * disk.f_frsize / 1e9),
+        "load": float(load.strip("{} ").split()[0]), "battery": int(battery[1]) if battery else None,
+        "power": battery[2] if battery else None, "awake": gates.stays_on()[1], "claude": claude, "top": top, "jobs": running,
+    }
+
+
+def last_sample():
+    for path in sorted(FOLDER.glob("samples-*.jsonl"), reverse=True)[:2]:
+        for line in reversed(path.read_text(errors="replace").splitlines()):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def take_sample(running):
+    """One session does it for all: the first to find the last one a minute old."""
+    ROOT.mkdir(parents=True, exist_ok=True)
+    mark = ROOT / "sampled"
+    with open(ROOT / "sampling", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        if mark.exists() and time.time() - mark.stat().st_mtime < EVERY_S:
+            return False
+        mark.touch()
+        before, now = last_sample(), sample(running() if callable(running) else running)
+        if before and abs(before["boot"] - now["boot"]) > 60:
+            crash = any(p.stat().st_mtime > before["t"] - 300 for p in Path("/Library/Logs/DiagnosticReports").glob("*.panic"))
+            log("restart", crashed=crash, last_seen=before["t"], back=now["boot"], last=before)
+        name = f"samples-{datetime.now():%Y-%m-%d}.jsonl"
+        new_day = not (FOLDER / name).exists()
+        _append(name, now, must_last=True)
+        return "new day" if new_day else True
+
+
+def forget():
+    """Deletes this folder's own records once they are old."""
+    for kind, days in KEEP_DAYS.items():
+        for path in FOLDER.glob(f"{kind}-*.jsonl"):
+            if time.time() - path.stat().st_mtime > days * 86400:
+                path.unlink()

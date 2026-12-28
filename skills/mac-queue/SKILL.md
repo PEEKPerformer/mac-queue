@@ -102,6 +102,10 @@ Say what you ran, what you expected and what happened, in a few sentences, as yo
 
 If you are asked to improve the queue, start with `macq notes` and `macq blocks`. Notes are what other sessions believed they saw. Reproduce one before you act on it, and close it with `macq notes --done N`.
 
+## If the queue itself is broken
+
+`macq health` says what is wrong, `macq stats` what the queue and the Mac did over the last days, with the last look before each crash. If a command says that pueue hangs or does not answer, run your work directly and tell the user. `macq off` makes every session on the Mac ignore the queue; that is for the user to decide, unless nothing works any more.
+
 ## Rules
 
 - A job that waits is working as intended. Report the reason from `macq queue`; do not run the command outside the queue to get around it.

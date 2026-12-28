@@ -50,19 +50,26 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   const told: string[] = []
   on('session.append', (_: unknown, e: any, next: any) => { told.push(e.message.content[0].text); return next(e) })
   const board = { mac: 'sleeps when the lid is closed', macState: 'sleeps', mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
+  const files = { isOff: false }
+  const events: any[] = []
+  on('fs.exists', () => ({ value: files.isOff }))
+  on('fs.read', () => ({ value: '{"version":"9"}' }))
+  on('session.end', (_: unknown, e: any) => ({ reason: e.reason }))
   on('fs.stat', () => { if (board.mtimeMs === 0) throw new Error('no file'); return { value: { kind: 'file', size: 1, mtimeMs: board.mtimeMs, isLink: false } } })
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
   on('ui.log', () => ({ value: undefined }))
   on('fs.list', () => ({ value: [] }))
   on('process.run', (_: unknown, e: any) => {
     const args = e.argv.slice(1).join(' ')
-    if (args === '_note') notes.push(JSON.parse(e.init?.stdin ?? e.stdin))
+    if (args === '_event') events.push(JSON.parse(e.init?.stdin ?? e.stdin))
+    else if (args === '_note') notes.push(JSON.parse(e.init?.stdin ?? e.stdin))
+    else if (args === '_sample') events.push({ e: 'sampled' })
     else asked.push(args)
     const stdout = args === 'board --json' ? JSON.stringify(board) : args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
     return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
-  return { asked, toasts, notes, told, board, clock: mock.clock(on) }
+  return { asked, toasts, notes, told, board, files, events, clock: mock.clock(on) }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -273,6 +280,45 @@ test('the user can take a post down in the pane', async ($, on) => {
   await ui.press({ key: 'remove-5' })
   expect(asked).toContain('board --remove 5')
   await ui.unmount()
+})
+
+test('three failures and it stands aside for ten minutes, for prompts and commands alike', async ($, on) => {
+  const { board, toasts, events, clock, asked } = engine(on, () => [])
+  on('tool.call', () => ({ result: {}, text: '' }))
+  board.mtimeMs = 1
+  ;(board as any).posts = undefined          // an answer the mod cannot use
+  for (let i = 0; i < 3; i += 1, board.mtimeMs += 1) expect((await $.prompt.submit({ text: 'hi' } as any) as any).text).toBe('hi')
+  expect(toasts.filter(one => one.includes('stands aside')).length).toBe(1)
+  expect(events.filter(one => one.e === 'error').length).toBe(3)
+  expect(events.filter(one => one.e === 'tripped').length).toBe(1)
+  expect((await $.tool.call({ tool: 'Bash', command: 'xcodebuild build' } as any)).deny).toBe(undefined)
+  Object.assign(board, { posts: [], mtimeMs: 9 })
+  await clock.advance(601_000)
+  expect((await $.tool.call({ tool: 'Bash', command: 'xcodebuild build' } as any)).deny).toContain('macq submit')
+  expect(asked.length).toBeGreaterThan(0)
+})
+
+test('switched off, it does nothing at all', async ($, on) => {
+  const { files, asked, told, board, notes } = engine(on, () => [])
+  files.isOff = true
+  Object.assign(board, { mtimeMs: 1, posts: [post(1, 'x')] })
+  on('tool.call', () => ({ result: {}, text: '' }))
+  expect((await $.tool.call({ tool: 'Bash', command: 'xcodebuild build' } as any)).deny).toBe(undefined)
+  await $.prompt.submit({ text: 'hi' } as any)
+  expect([...asked, ...told, ...notes]).toEqual([])
+})
+
+test('it writes down what it costs and looks at the Mac once a minute', async ($, on) => {
+  const { events, clock } = engine(on, () => [])
+  on('tool.call', () => ({ result: {}, text: '' }))
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
+  await $.prompt.submit({ text: 'hi' } as any)
+  await clock.advance(310_000)
+  const cost = events.find(one => one.e === 'cost')
+  expect([cost.calls, cost.prompts, cost.session]).toEqual([1, 1, 'me'])
+  expect(events.some(one => one.e === 'sampled')).toBe(true)
+  expect(events.find(one => one.e === 'session').version).toBe('9')
 })
 
 test('an idle queue starts no process', async ($, on) => {
