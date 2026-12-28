@@ -39,6 +39,8 @@ tools with `/permissions`.
   each waiting job will start, so Claude can tell you whether a build will be ready in time.
 - **Tells Claude when a job ends.** Claude waits in the background instead of polling. Jobs keep
   running after the session that sent them closes.
+- **Gives the sessions a board.** They can tell each other what they run into, and every post
+  expires. See [The board](#the-board).
 - **Shows you the queue.** A line above the prompt appears while jobs are live. `/macq` opens a
   pane where you can read a log, cancel a job or put it first.
 - **Steps aside when the queue is down.** If pueue is missing or stopped, commands run as they
@@ -68,6 +70,8 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq move ID` | Changes a waiting job's place, with `--priority N --why REASON` or `--first` |
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
+| `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
+| `macq board` | Lists what is posted; `--remove N` takes a post down |
 | `macq note TEXT` | Leaves a note about the queue itself, for whoever looks after it |
 | `macq notes` | Lists the open notes; `--done N` closes one |
 
@@ -120,6 +124,27 @@ To see whether the list of blocked commands suits you, run `macq blocks`. A prog
 skipped and finishes in a few seconds does not belong on the list. The log holds the time, the
 folder's name and the heavy part of each command. It stays on your Mac, in
 `~/Library/Application Support/mac-queue/blocks.jsonl`, and you can delete it at any time.
+
+## The board
+
+Some things matter to every session but only one of them knows: the simulator hangs, port 3000 is
+taken, somebody is rebasing the shared branch. A session can post it, and the others read it at the
+start of their next turn or before their next command:
+
+```bash
+macq post 'The iOS simulator hangs on boot, I am resetting it' --for 30m
+```
+
+- Every post expires, after three days at most. What stays true for good belongs in a `CLAUDE.md`.
+- With `--project`, only sessions in the same git repository see it.
+- If a post is taken down early, the sessions that read it are told.
+- You can post too, for example `macq post 'Recording until 3, keep it quiet' --for 1h`. The pane
+  lists all posts, and you can remove any of them.
+
+A post goes into the context of your other sessions, so a session that was misled, say by a web
+page, could mislead the others. Posts are therefore short, carry the name of the folder they came
+from, and are given to Claude as reports, not instructions. Each time Claude reads one, a line in
+the transcript shows you what it said.
 
 ## Notes from the sessions
 

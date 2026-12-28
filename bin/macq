@@ -11,6 +11,8 @@
     macq move ID --first      put it before everything else that waits (you, not an agent)
     macq resume               start the queue again after a restart paused it
     macq blocks               which commands the mod refused, and which were skipped past it
+    macq post TEXT --for 2h [--project]     tell the other sessions something about this Mac, or this project, for a while
+    macq board [--remove N]   what sessions have posted that still holds
     macq note TEXT [--job ID] tell whoever looks after the queue what went wrong or is missing
     macq notes [--done N]     read those notes, or mark one as dealt with
 
@@ -39,6 +41,7 @@ import forecast  # noqa: E402
 
 GROUP = "macq"
 MAX_WAIT = 7 * 86400
+LONGEST_POST = 3 * 86400
 GRACE = 10                 # seconds between asking a job to stop and killing it
 POLL = 2
 os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"      # an app's PATH lacks these
@@ -87,11 +90,11 @@ def span(sec):
 
 
 def seconds(text):
-    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", text)
+    m = re.fullmatch(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", text)
     if not text or not m:
-        raise argparse.ArgumentTypeError("use 90s, 30m, 2h or 1h30m")
-    h, mi, s = (int(x or 0) for x in m.groups())
-    return h * 3600 + mi * 60 + s
+        raise argparse.ArgumentTypeError("use 90s, 30m, 2h, 1h30m or 3d")
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + s
 
 
 def record(h, key):
@@ -289,7 +292,9 @@ def queue(a):
     if a.json:
         keys = ("id", "name", "state", "detail", "when", "priority", "why", "sender", "moved")
         print(json.dumps({
-            "isPaused": paused, "notes": len(open_notes()), "pressure": word, "freeGb": round(h.free_gb(), 1),
+            "isPaused": paused, "notes": len(open_notes()),
+            "board": [{"n": p["n"], "until": clock(p["until"]), "text": p["text"], "from": "you" if p["by"]["user"] else p["by"]["from"]}
+                      for p in board_now()], "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
             "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
             "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]}))
@@ -298,6 +303,8 @@ def queue(a):
           f"   Mac: {h.free_gb():.1f} GB free, pressure {word}, {h.compressed():.0%} compressed")
     if paused:
         print("QUEUE PAUSED (pueue does this after a restart). To start it: macq resume")
+    for p in for_here(board_now()):
+        print(f"BOARD {shown_post(p)}")
     if shown:
         print(f"{'ID':>4}  {'NAME':24}  {'STATE':9}  {'TIME':>7}  {'PRI':>3}  DETAIL")
     for r in shown:
@@ -415,7 +422,7 @@ def note(a):
     text = " ".join(a.text).strip()[:1500]
     if not text:
         sys.exit("macq: say what happened, what you expected, and the command")
-    n = sum("text" in line for line in read_back("notes.jsonl")) + 1
+    n = max((line.get("n", 0) for line in read_back("notes.jsonl")), default=0) + 1
     version = json.loads((HERE.parent / ".claude-plugin/plugin.json").read_text())["version"]
     line = {"n": n, "at": datetime.now().astimezone().isoformat(timespec="seconds"), "by": caller(), "version": version, "text": text}
     if a.job is not None:
@@ -448,6 +455,61 @@ def notes(a):
         if "job" in line:
             print(f"   about job {line['job']}")
         print("   " + line["text"].replace("\n", "\n   ") + "\n")
+
+
+def post(a):
+    text, now = " ".join(" ".join(a.text).split()), time.time()
+    if not text or len(text) > 300:
+        sys.exit("macq: a post is one short text, at most 300 characters")
+    if not 60 <= a.time <= LONGEST_POST:
+        sys.exit("macq: --for takes 1m to 3d. What stays true for longer belongs in the project's CLAUDE.md; ask the user.")
+    same = next((p for p in board_now() if p["text"] == text), None)
+    if same:
+        sys.exit(f"macq: post {same['n']} says that already, until {clock(same['until'])}")
+    n = max((line.get("n", 0) for line in read_back("board.jsonl")), default=0) + 1
+    write_down("board.jsonl", {"n": n, "at": now, "until": now + a.time, "text": text, "by": caller(),
+                               "project": forecast.project(Path.cwd())[0] if a.project else None})
+    print(f"post {n} is up until {clock(now + a.time)}, for {'sessions in this project' if a.project else 'every session on this Mac'}. "
+          f"If it stops being true sooner: macq board --remove {n}")
+
+
+def clock(at):
+    then = datetime.fromtimestamp(at)
+    return then.strftime("%H:%M" if then.date() == datetime.now().date() else "%a %H:%M")
+
+
+def board_now(removed=False):
+    """The posts that still hold, or those taken down before their time."""
+    lines = read_back("board.jsonl")
+    gone = {line["remove"] for line in lines if "remove" in line}
+    return [p for p in lines if "text" in p and p["until"] > time.time() and (p["n"] in gone) == removed]
+
+
+def for_here(posts):
+    here = forecast.project(Path.cwd())[0] if any(p["project"] for p in posts) else None
+    return [p for p in posts if p["project"] in (None, here)]
+
+
+def shown_post(p):
+    who = "the user" if p["by"]["user"] else f"a session in {p['by']['from']}"
+    return f"{p['n']}. until {clock(p['until'])}, {who}{', about this project' if p['project'] else ''}: {p['text']}"
+
+
+def board(a):
+    if a.remove is not None:
+        found = next((p for p in board_now() if p["n"] == a.remove), None)
+        if not found:
+            sys.exit(f"macq: no post {a.remove} on the board")
+        if found["by"]["user"] and not caller()["user"]:
+            sys.exit("macq: the user posted this. Ask them before you take it down.")
+        write_down("board.jsonl", {"remove": a.remove, "at": time.time(), "by": caller()})
+        return print(f"post {a.remove} taken down; the sessions that read it are told")
+    if a.json:
+        slim = lambda posts: [{"n": p["n"], "at": clock(p["at"]), "until": clock(p["until"]), "text": p["text"], "by": p["by"],
+                               "isProject": bool(p["project"])} for p in posts]
+        return print(json.dumps({"posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
+    posts = for_here(board_now())
+    print("\n".join(map(shown_post, posts)) or "nothing on the board")
 
 
 def resume(_):
@@ -600,6 +662,15 @@ def main():
     s.add_argument("text", nargs="+")
     s.add_argument("--job", type=int, metavar="ID", help="the job it is about")
     s.set_defaults(fn=note)
+    s = sub.add_parser("post")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--for", dest="time", type=seconds, required=True, metavar="2h", help="how long it holds, 1m to 3d")
+    s.add_argument("--project", action="store_true", help="only for sessions in this project")
+    s.set_defaults(fn=post)
+    s = sub.add_parser("board")
+    s.add_argument("--remove", type=int, metavar="N")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=board)
     s = sub.add_parser("notes")
     s.add_argument("--done", type=int, metavar="N")
     s.set_defaults(fn=notes)

@@ -25,6 +25,8 @@ export type Queue = {
   isPaused: boolean
   /** Open notes from sessions about the queue itself, read with `macq notes` */
   notes: number
+  /** What sessions posted for each other that still holds */
+  board: { n: number; until: string; text: string; from: string }[]
   cpu: { used: number; of: number }
   memory: { used: number; of: number }
   freeGb: number
@@ -32,10 +34,22 @@ export type Queue = {
   jobs: Job[]
 }
 
+export type Post = {
+  n: number
+  at: string
+  until: string
+  text: string
+  by: { user: boolean; session: string | null; from: string }
+  isProject: boolean
+}
+
+/** The posts Claude has read in this conversation; a new session id starts over. */
+export type Told = { session: string; posts: number[] }
+
 export type Log = { id: number; text: string }
 
 declare module 'claude-code' {
   interface PluginState {
-    'mac-queue': { queue: Shaped<Queue | null>; asking: number | null; log: Log | null }
+    'mac-queue': { queue: Shaped<Queue | null>; asking: number | null; told: Told | null; log: Log | null }
   }
 }

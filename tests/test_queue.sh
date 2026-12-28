@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -75,6 +75,21 @@ priority)
   ok "a running job stays" "$($MACQ move $now --first 2>&1)" "not waiting"
   $MACQ wait $now $normal $low $high $later >/dev/null
   ok "they ran in that order" "$(tr '\n' ' ' < $D/order)" "later high low normal" ;;
+board)
+  agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
+  ok "a post needs a time" "$(agent s1 post hello)" "--for"
+  ok "and not a long one" "$(agent s1 post hello --for 9d)" "CLAUDE.md"
+  ok "it goes up" "$(agent s1 post 'The simulator hangs' --for 2h)" "post 1 is up until*every session on this Mac"
+  ok "twice is once" "$(agent s2 post 'The simulator hangs' --for 1h)" "post 1 says that already"
+  agent s1 post 'Builds here need 6 GB' --for 1h --project >/dev/null; $MACQ post 'Recording, keep it quiet' --for 1h >/dev/null
+  print "{\"n\":4,\"at\":1,\"until\":2,\"text\":\"long gone\",\"by\":{\"user\":false,\"from\":\"x\"},\"project\":null}" >> $D/q/board.jsonl
+  ok "what expired is gone" "$($MACQ board | grep -c 'long gone')" "0"
+  ok "this project sees its own" "$($MACQ board)" "1. until*2. until*about this project: Builds here*3. until*the user: Recording"
+  ok "another project does not" "$(cd /; $MACQ board | grep -c 'Builds here')" "0"
+  ok "the queue shows the board" "$($MACQ queue)" "BOARD 1. until*simulator"
+  ok "an agent leaves the user's post up" "$(agent s1 board --remove 3)" "the user posted this"
+  ok "anyone can take down the rest" "$(agent s2 board --remove 1; $MACQ board --json | jq -r '"\(.posts | length) \(.removed[0].n)"')" "taken down*2 1"
+  ok "a number is never used again" "$(agent s1 post next --for 1h)" "post 5 is up" ;;
 times)
   export HEAVYQ_CPU=1
   first=$(sub -n nap --mem 0.1 -- sleep 6); short=$(sub -n short --mem 0.1 -- sleep 3); bad=$(sub -n bad --mem 0.1 -- 'sleep 1; exit 1')

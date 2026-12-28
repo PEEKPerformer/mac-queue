@@ -24,9 +24,14 @@ def place(command, cwd):
     """The project and the folder in it, the same for every git worktree of the project."""
     there = re.match(GO_TO, command)
     folder = Path(cwd, os.path.expanduser(shlex.split(there[1])[0])) if there else Path(cwd)
+    return "\n".join(project(folder))
+
+
+def project(folder):
+    """(the project, the folder in it). The project is the git repository, shared by its worktrees, or else the folder."""
     git = subprocess.run(["git", "-C", str(folder), "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-prefix"],
                          capture_output=True, text=True)
-    return git.stdout if git.returncode == 0 else str(folder.resolve())
+    return tuple(git.stdout.split("\n")[:2]) if git.returncode == 0 else (str(Path(folder).resolve()), "")
 
 
 def likes(command, name, cwd):

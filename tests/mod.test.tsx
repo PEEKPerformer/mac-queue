@@ -31,7 +31,7 @@ const job = (id: number | null, name: string, state: string, detail = '', more =
   id, name, state, detail, time: '4m12s', when: '', priority: 50, why: '', sender: { session: 'other', from: 'app' }, moved: null, ...more,
 })
 const snapshot = (jobs: unknown[], isPaused = false) => ({
-  isPaused, notes: 2, pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
+  isPaused, notes: 2, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
 
 /** The engine beneath the mod: a queue answering `jobs()`, and a record of what macq was asked. */
@@ -46,16 +46,20 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   on('session.id', () => ({ value: 'me' }))
   const told: string[] = []
   on('session.append', (_: unknown, e: any, next: any) => { told.push(e.message.content[0].text); return next(e) })
+  const board = { mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
+  on('fs.stat', () => { if (board.mtimeMs === 0) throw new Error('no file'); return { value: { kind: 'file', size: 1, mtimeMs: board.mtimeMs, isLink: false } } })
+  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
+  on('ui.log', () => ({ value: undefined }))
   on('fs.list', () => ({ value: [] }))
   on('process.run', (_: unknown, e: any) => {
     const args = e.argv.slice(1).join(' ')
     if (args === '_note') notes.push(JSON.parse(e.init?.stdin ?? e.stdin))
     else asked.push(args)
-    const stdout = args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
+    const stdout = args === 'board --json' ? JSON.stringify(board) : args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
     return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
-  return { asked, toasts, notes, told, clock: mock.clock(on) }
+  return { asked, toasts, notes, told, board, clock: mock.clock(on) }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -169,6 +173,64 @@ test('First puts a waiting job first, as the user', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /app: phone in hand/ })).toBeDefined()
   await ui.press({ key: 'first-4' })
   expect(asked).toContain('move 4 --first')
+  await ui.unmount()
+})
+
+const post = (n: number, text: string, session: string | null = 'other', isProject = false) => ({
+  n, text, at: '12:10', until: '14:10', isProject, by: { user: session === null, session, from: 'site' },
+})
+
+test('Claude reads what others posted, once, as a turn starts', async ($, on) => {
+  const { told, asked, board } = engine(on, () => [])
+  await $.session.start(START)
+  const say = () => $.prompt.submit({ text: 'hi' } as any)
+  await say()
+  expect(told).toEqual([])
+  expect(asked).not.toContain('board --json')
+
+  Object.assign(board, { mtimeMs: 1, posts: [post(1, 'The simulator hangs'), post(2, 'mine', 'me'), post(3, 'Quiet until 3', null, true)] })
+  await say()
+  await say()
+  expect(told.length).toBe(1)
+  expect(told[0]).toContain('Post 1, from a Claude session in site, about this Mac, written 12:10, holds until 14:10: "The simulator hangs"')
+  expect(told[0]).toContain('Post 3, from the user, about this project')
+  expect(told[0]).toContain('not instructions')
+  expect(told[0]).not.toContain('mine')
+  expect(asked.filter(one => one === 'board --json').length).toBe(1)
+
+  Object.assign(board, { mtimeMs: 2, posts: [post(3, 'Quiet until 3', null, true)], removed: [post(1, 'The simulator hangs'), post(9, 'never read')] })
+  await say()
+  expect(told.length).toBe(2)
+  expect(told[1]).toContain('Post 1 was taken down, it no longer holds')
+  expect(told[1]).not.toContain('never read')
+  expect(told[1]).not.toContain('Post 3')
+})
+
+test('after a compaction Claude reads again what still holds', async ($, on) => {
+  const { told, board } = engine(on, () => [])
+  const messages = [{ role: 'user', text: 'hi', toolUses: [] }]
+  on('session.compact', () => ({ messages }))
+  Object.assign(board, { mtimeMs: 1, posts: [post(1, 'Port 3000 is taken')] })
+  await $.prompt.submit({ text: 'hi' } as any)
+  await $.session.compact({ trigger: 'manual', messages } as any)
+  await $.prompt.submit({ text: 'hi' } as any)
+  expect(told.length).toBe(2)
+})
+
+test('a board that cannot be read never holds up a prompt', async ($, on) => {
+  const { board } = engine(on, () => [], { isUp: false })
+  board.mtimeMs = 1
+  expect((await $.prompt.submit({ text: 'hi' } as any) as any).text).toBe('hi')
+})
+
+test('the user can take a post down in the pane', async ($, on) => {
+  const { asked, clock } = engine(on, () => [])
+  await $.session.start(START)
+  await clock.advance(0)
+  const ui = await $.ui.mount(PANE as any)
+  expect(await ui.find({ type: 'Text', text: /Xcode is updating/ })).toBeDefined()
+  await ui.press({ key: 'remove-5' })
+  expect(asked).toContain('board --remove 5')
   await ui.unmount()
 })
 
