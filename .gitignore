@@ -1,0 +1,5 @@
+# Written by Claude Code when it loads the mod; lists your own MCP tools
+.claude-plugin/types/
+tsconfig.json
+__pycache__/
+.DS_Store

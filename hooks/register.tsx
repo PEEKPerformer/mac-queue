@@ -1,0 +1,189 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Job, Queue } from '../types'
+import { whyQueue } from './heavy'
+
+const PANE = 'mac-queue'
+const EVERY_MS = 10_000
+
+const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-1' })
+const asking = atom({ plugin: 'mac-queue', key: 'asking' } as const, null)
+const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
+
+const isLive = (job: Job) => job.state === 'RUNNING' || job.state === 'PENDING'
+const macq = ($: EngineInterface, ...args: string[]) =>
+  $.process.run([`${$.plugin.root}/bin/macq`, ...args], { timeoutMs: 20_000 })
+
+/** Jobs this session sent, so only it says when they end. */
+const mine = new Set<number>()
+let isReading = false
+
+async function refresh($: EngineInterface) {
+  if (isReading) return
+  isReading = true
+  try {
+    const ran = await macq($, 'queue', '--json')
+    if (ran.exitCode !== 0) return
+    const now: Queue = JSON.parse(ran.stdout)
+    for (const job of now.jobs) {
+      if (job.id !== null && !isLive(job) && mine.delete(job.id)) {
+        $.ui.toast(`${job.name}: ${job.state.toLowerCase()} after ${job.time}`)
+      }
+    }
+    await update($, queue, () => now)
+  } finally {
+    isReading = false
+  }
+}
+
+/** Looks in the ledger's folder first: an idle queue costs no process. */
+async function tick($: EngineInterface) {
+  const known = await read($, queue)
+  const root = (await $.env.get('HEAVYQ_DIR')) ?? `${await $.env.get('HOME')}/.cache/heavyq`
+  const files = await $.fs.list(`${root}/jobs`).catch(() => [])
+  if (known?.jobs.some(isLive) || files.some(file => file.name.endsWith('.json'))) await refresh($)
+}
+
+async function isShortOnMemory($: EngineInterface) {
+  const ran = await $.process.run([
+    '/usr/sbin/sysctl', '-n', 'kern.memorystatus_vm_pressure_level',
+    'vm.compressor.pages_compressed', 'vm.compressor.pages_compressed_limit',
+  ])
+  const [pressure = 1, used = 0, limit = 0] = ran.stdout.trim().split('\n').map(Number)
+  return pressure >= 2 || (limit > 0 && used / limit > 0.6)
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'macq',
+      description: "Show this Mac's job queue",
+      immediate: true,
+    })
+    if (e.isInteractive) {
+      void refresh($).catch(() => {})
+      $.clock.every(EVERY_MS, () => void tick($).catch(() => {}))
+    }
+
+    return next(e)
+  })
+
+  on('command.run', { command: 'macq' }, async $ => {
+    await refresh($)
+    const opened = await $.ui.open({ id: PANE, title: 'Mac queue', closeOnEscape: true })
+    if (opened.isPlaced) return { text: 'Queue opened.' }
+
+    return { text: (await macq($, 'queue')).stdout.trim() }
+  })
+
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const why = await whyQueue(e.command, () => isShortOnMemory($))
+    if (why !== null) {
+      const bin = `${$.plugin.root}/bin/macq`
+      return {
+        deny:
+          `${why}. Send it through the Mac's job queue instead: ` +
+          `${bin} submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME -- 'COMMAND', then run ` +
+          `\`${bin} wait ID\` with run_in_background so you are told when it ends. Do not poll. ` +
+          'If this command is really quick, run it again with MACQ_SKIP=1 in front.',
+      }
+    }
+
+    const ran = await next(e)
+    if (/\bmacq submit\b/.test(e.command)) {
+      for (const sent of (ran.text ?? '').matchAll(/^job (\d+) submitted/gm)) mine.add(Number(sent[1]))
+      void refresh($).catch(() => {})
+    }
+
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const live = (await read($, queue))?.jobs.filter(isLive) ?? []
+    if (e.props.hasSurvey || live.length === 0) return next(e)
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const running = live.filter(job => job.state === 'RUNNING')
+    const waiting = live.length - running.length
+    const first = running[0] ?? live[0]!
+
+    return (
+      <Box gap="sm">
+        <Text dimColor wrap="truncate">
+          Mac queue: {running.length} running{waiting > 0 ? `, ${waiting} waiting` : ''} · {first.name} {first.time}
+          {first.state === 'PENDING' ? ` (${first.detail})` : ''}
+        </Text>
+        <Button key="show" label="Show" dimColor onPress={() => $.ui.open({ id: PANE, title: 'Mac queue', closeOnEscape: true })} />
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const now = await read($, queue)
+    if (now === null) return <Text dimColor>Reading the queue. If this stays, pueue may not be running.</Text>
+
+    const sure = await read($, asking)
+    const shown = await read($, log)
+    const live = now.jobs.filter(isLive)
+    const done = now.jobs.filter(job => !isLive(job)).reverse()
+
+    const showLog = async (id: number) => {
+      const ran = await macq($, 'log', String(id), '-n', '15')
+      await update($, log, () => ({ id, text: ran.stdout.trim() || 'No output yet.' }))
+    }
+    const cancel = async (id: number) => {
+      await macq($, 'cancel', String(id))
+      await update($, asking, () => null)
+      await refresh($)
+    }
+
+    const row = (job: Job) => (
+      <Box flexDirection="column" marginBottom={isLive(job) ? 1 : 0}>
+        <Box gap="sm">
+          <Text bold={job.state === 'RUNNING'} dimColor={!isLive(job)} wrap="truncate">
+            {job.id ?? '-'} {job.name}
+          </Text>
+          <Text dimColor>{job.state.toLowerCase()} {job.time}</Text>
+          {job.id !== null && <Button key={`log-${job.id}`} label="Log" dimColor onPress={() => showLog(job.id!)} />}
+          {job.id !== null && isLive(job) && sure !== job.id && (
+            <Button key={`cancel-${job.id}`} label="Cancel" dimColor onPress={() => update($, asking, () => job.id)} />
+          )}
+          {job.id !== null && isLive(job) && sure === job.id && (
+            <Button key={`sure-${job.id}`} label="Really cancel" onPress={() => cancel(job.id!)} />
+          )}
+        </Box>
+        {job.detail !== '' && isLive(job) && <Text dimColor>  {job.detail}</Text>}
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>
+          {now.cpu.used}/{now.cpu.of} cpu · {now.memory.used}/{now.memory.of} GB · Mac has {now.freeGb} GB free, pressure {now.pressure}
+        </Text>
+        {now.isPaused && (
+          <Box gap="sm">
+            <Text>Paused after a restart.</Text>
+            <Button key="resume" label="Resume" onPress={async () => { await macq($, 'resume'); await refresh($) }} />
+          </Box>
+        )}
+        <Box flexDirection="column" marginTop={1}>
+          {live.length === 0 && <Text dimColor>Nothing running or waiting.</Text>}
+          {live.map(row)}
+        </Box>
+        {done.length > 0 && <Box flexDirection="column" marginTop={1}>{done.map(row)}</Box>}
+        {shown !== null && (
+          <Box flexDirection="column" marginTop={1}>
+            <Box gap="sm">
+              <Text bold>Log of job {shown.id}</Text>
+              <Button key="hide-log" label="Hide" dimColor onPress={() => update($, log, () => null)} />
+            </Box>
+            <Text mono dimColor>{shown.text}</Text>
+          </Box>
+        )}
+      </Box>
+    )
+  })
+}

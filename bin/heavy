@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""heavy: a one-machine job queue, so parallel agents cannot flatten this Mac.
+
+    heavy run -p build -- xcodebuild ...     wait for a slot, then run
+    heavy status                             who is running, who is waiting
+    heavy cancel ID                          stop or dequeue a job
+    heavy hold sim | release sim             keep simulator jobs waiting, or let them go
+
+The queue is machine-wide (~/.cache/heavyq), so every worktree and every Claude
+session that uses it shares one budget. A job starts when its CPU, memory and
+named locks fit beside everything running AND everything queued ahead of it:
+small jobs may slip past a big one only if they cannot delay it. The memory really
+left on the Mac is checked too, because most of the load here comes from outside.
+A Mac that runs out of compressed memory panics, so when in doubt a job waits.
+
+HEAVYQ_CPU and HEAVYQ_MEM set the budget; by default it is all but four CPUs and half
+the memory. Set HEAVYQ_SIM to a name prefix to have simulators with that name shut down
+after every job that used one: booted and idle, a simulator still holds about 3.5 GB.
+
+Exit code is the command's own. 124 = ran past --timeout, 75 = never got a slot.
+"""
+import argparse, fcntl, json, os, shutil, signal, subprocess, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(os.environ.get("HEAVYQ_DIR", Path.home() / ".cache/heavyq"))
+CAP_CPU = int(os.environ.get("HEAVYQ_CPU", max(2, (os.cpu_count() or 4) - 4)))
+CAP_MEM = float(os.environ.get("HEAVYQ_MEM") or os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**31)
+RESERVE_GB = 2.5         # left for everything outside the queue
+COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 macOS panics
+SETTLE_S = 45            # a job this young has not taken its memory yet
+MIN_DISK_GB = 10
+SIM = os.environ.get("HEAVYQ_SIM", "")   # name prefix; empty leaves every simulator alone
+#            cpu mem  locks that only one job may hold
+PROFILES = {
+    "light": (1, 1, []),
+    "build": (4, 4, ["xcode"]),
+    "sim":   (CAP_CPU, 5, ["sim"]),            # runs alone: booting one starts ~100 processes
+    "test":  (CAP_CPU, 5, ["xcode", "sim"]),   # xcodebuild test; for `swift test` use build
+    "ml":    (4, 6, ["ml"]),
+}
+
+
+holding = False
+
+
+@contextmanager
+def locked():
+    global holding
+    if holding:            # a signal handler interrupting us while we hold the lock
+        yield
+        return
+    (ROOT / "jobs").mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        holding = True
+        try:
+            yield
+        finally:
+            holding = False
+
+
+def born(pid):
+    """Process start time, or None if it is gone. Guards against pid reuse."""
+    r = subprocess.run(["ps", "-o", "lstart=,stat=", "-p", str(pid)], capture_output=True, text=True)
+    out = r.stdout.split()
+    return None if not out or out[-1].startswith("Z") else " ".join(out[:-1])
+
+
+def save(job):
+    path = ROOT / "jobs" / f"{job['id']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job))
+    tmp.replace(path)
+
+
+def drop(job):
+    (ROOT / "jobs" / f"{job['id']}.json").unlink(missing_ok=True)
+
+
+def kill_group(job, sig):
+    if job.get("child") and born(job["child"]) == job.get("child_born"):
+        try:
+            os.killpg(job["child"], sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def load():
+    """Every live job in queue order. A dead wrapper's orphan is killed here."""
+    jobs = []
+    for p in sorted((ROOT / "jobs").glob("*.json")):
+        job = json.loads(p.read_text())
+        if born(job["pid"]) == job["born"]:
+            jobs.append(job)
+        else:
+            kill_group(job, signal.SIGKILL)
+            drop(job)
+    return sorted(jobs, key=lambda j: j["ticket"])
+
+
+def sysctl(name):
+    return int(subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip() or 0)
+
+
+def pressure():
+    """1 normal, 2 warning, 4 critical."""
+    return int(os.environ.get("HEAVYQ_PRESSURE") or sysctl("kern.memorystatus_vm_pressure_level"))
+
+
+def free_gb():
+    """What macOS says is still available, not only unused pages."""
+    fake = os.environ.get("HEAVYQ_FREE")
+    return float(fake) if fake else sysctl("kern.memorystatus_level") / 100 * sysctl("hw.memsize") / 2**30
+
+
+def compressed():
+    """How full the kernel's table of compressed memory is, 0 to 1. At 1 macOS panics, whatever is free."""
+    fake = os.environ.get("HEAVYQ_COMPRESSED")
+    limit = sysctl("vm.compressor.pages_compressed_limit")
+    return float(fake) if fake else sysctl("vm.compressor.pages_compressed") / limit if limit else 0
+
+
+def blocked_by(me, jobs):
+    """Why this job cannot start yet, or None if it can."""
+    held_back = {f.name[5:] for f in ROOT.glob("hold-*")}
+    if held_back & set(me["locks"]):
+        return f"hold on {'+'.join(sorted(held_back & set(me['locks'])))} jobs"
+    cpu, mem, held = CAP_CPU, CAP_MEM, set()
+    running = [j for j in jobs if j["state"] == "run"]
+    ahead = [j for j in jobs if j["state"] == "wait" and j["ticket"] < me["ticket"] and not held_back & set(j["locks"])]
+    for j in running + ahead:
+        cpu, mem = cpu - j["cpu"], mem - j["mem"]
+        held |= set(j["locks"])
+    clash = held & set(me["locks"])
+    if clash:
+        return f"lock {'+'.join(sorted(clash))}"
+    if me["cpu"] > cpu or me["mem"] > mem:
+        return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB)"
+    if pressure() >= 2:
+        return "memory pressure"
+    if me["locks"] and compressed() > COMPRESSED_MAX:
+        return f"compressed memory ({compressed():.0%} of what makes macOS crash; a restart empties it)"
+    claimed = sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S)
+    room = free_gb() - claimed - RESERVE_GB
+    if me["mem"] > room:
+        return f"free memory (room for {max(room, 0):.1f} GB, needs {me['mem']:g})"
+    return None
+
+
+def close_simulators():
+    out = subprocess.run(["xcrun", "simctl", "list", "-j", "devices", "booted"], capture_output=True, text=True).stdout
+    for devices in json.loads(out or "{}").get("devices", {}).values():
+        for d in devices:
+            if d["name"].startswith(SIM):
+                subprocess.run(["xcrun", "simctl", "shutdown", d["udid"]], capture_output=True)
+
+
+def finish(job):
+    """Leave the queue. The simulator goes first, so its memory is free before the next job looks."""
+    with locked():
+        if "sim" in job["locks"] and job.get("child") and SIM:
+            close_simulators()
+        drop(job)
+
+
+def run(a):
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        sys.exit("heavy: nothing to run")
+    if os.environ.get("HEAVYQ_JOB"):          # already inside a job: no second slot
+        os.execvp(cmd[0], cmd)
+    free = shutil.disk_usage(Path.home()).free / 1e9
+    if free < MIN_DISK_GB:
+        sys.exit(f"heavy: only {free:.0f} GB of disk left, refusing to start")
+
+    cpu, mem, locks = PROFILES[a.profile]
+    me = dict(id=f"{os.getpid()}", ticket=time.time_ns(), pid=os.getpid(), born=born(os.getpid()),
+              state="wait", profile=a.profile, locks=locks, since=time.time(), cwd=os.getcwd(),
+              cpu=min(a.cpu or cpu, CAP_CPU), mem=min(a.mem or mem, CAP_MEM), cmd=" ".join(cmd)[:300])
+
+    def bail(sig, _):
+        kill_group(me, signal.SIGTERM)
+        finish(me)
+        os._exit(128 + sig)
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, bail)
+
+    with locked():
+        save(me)
+    start, said, child = time.time(), None, None
+    while child is None:
+        waited = time.time() - start
+        with locked():
+            why = blocked_by(me, load())
+            if why is None:
+                env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
+                try:
+                    child = subprocess.Popen(["nice", "-n", "10", *cmd], start_new_session=True, env=env)
+                except OSError as e:
+                    drop(me)
+                    sys.exit(f"heavy: {e}")
+                me.update(state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
+                save(me)
+                break
+        if why.split(" (")[0] != said:
+            said = why.split(" (")[0]
+            print(f"heavy: waiting on {why}", file=sys.stderr, flush=True)
+        if waited > a.max_wait:
+            with locked():
+                drop(me)
+            print(f"heavy: gave up after {waited:.0f}s waiting on {why}", file=sys.stderr)
+            sys.exit(75)
+        time.sleep(1)
+    try:
+        code = child.wait(timeout=a.timeout)
+    except subprocess.TimeoutExpired:
+        print(f"heavy: timed out after {a.timeout}s", file=sys.stderr)
+        kill_group(me, signal.SIGTERM)
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            kill_group(me, signal.SIGKILL)
+        code = 124
+    finish(me)
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+def status(_):
+    with locked():
+        jobs = load()
+    run_ = [j for j in jobs if j["state"] == "run"]
+    for f in ROOT.glob("hold-*"):
+        print(f"ON HOLD: {f.name[5:]} jobs")
+    print(f"budget {CAP_CPU} cpu / {CAP_MEM:g} GB, in use {sum(j['cpu'] for j in run_)} cpu / "
+          f"{sum(j['mem'] for j in run_):g} GB, memory pressure "
+          f"{ {1: 'normal', 2: 'high', 4: 'critical'}.get(pressure(), '?')}, {free_gb():.1f} GB free, {compressed():.0%} compressed, "
+          f"load {os.getloadavg()[0]:.1f}")
+    for j in jobs:
+        print(f"{j['state']:4}  {j['id']:>6}  {j['profile']:5}  {time.time() - j['since']:5.0f}s  {j['cmd'][:90]}")
+
+
+def cancel(a):
+    with locked():
+        hit = [j for j in load() if j["id"] == a.id]
+    if not hit:
+        sys.exit(f"heavy: no job {a.id}")
+    os.kill(hit[0]["pid"], signal.SIGTERM)
+
+
+def hold(a):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    (ROOT / f"hold-{a.lock}").touch()
+
+
+def release(a):
+    (ROOT / f"hold-{a.lock}").unlink(missing_ok=True)
+
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+sub = p.add_subparsers(required=True)
+r = sub.add_parser("run")
+r.add_argument("-p", "--profile", choices=PROFILES, default="light")
+r.add_argument("--cpu", type=int)
+r.add_argument("--mem", type=float, help="GB")
+r.add_argument("--timeout", type=int, default=1800, help="seconds of running")
+r.add_argument("--max-wait", type=int, default=3600, help="seconds of queueing")
+r.add_argument("cmd", nargs=argparse.REMAINDER)
+r.set_defaults(fn=run)
+sub.add_parser("status").set_defaults(fn=status)
+for name, fn in (("hold", hold), ("release", release)):
+    h = sub.add_parser(name)
+    h.add_argument("lock", choices=sorted({k for _, _, locks in PROFILES.values() for k in locks}))
+    h.set_defaults(fn=fn)
+c = sub.add_parser("cancel")
+c.add_argument("id")
+c.set_defaults(fn=cancel)
+if __name__ == "__main__":
+    args = p.parse_args()
+    args.fn(args)

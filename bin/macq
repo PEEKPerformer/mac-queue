@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""macq: a Slurm-style job queue for this Mac.
+
+    macq submit [-p PROFILE] [--mem GB] [--cpu N] [--time 2h] [--after ID] [-n NAME] -- COMMAND
+    macq queue                what is running, waiting (and why), and recently finished
+    macq wait ID [ID ...]     block until done, print the end of the log, exit with the job's code
+    macq log ID [-n LINES]    output so far
+    macq cancel ID [ID ...]   stop a job, or take it out of the queue
+    macq resume               start the queue again after a restart paused it
+
+pueue holds the jobs, so they outlive the session that sent them. bin/heavy decides
+when each one starts, from a ledger in ~/.cache/heavyq. It also runs on its own, and
+jobs sent either way share one CPU and memory budget.
+
+macOS has no hard memory limits, so each job is watched instead: it is killed
+if it passes what it asked for while the Mac is short on memory, or passes twice
+what it asked for at any time.
+"""
+import argparse, ctypes, json, os, re, secrets, shlex, signal, subprocess, sys, time
+from datetime import datetime, timezone
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GROUP = "macq"
+MAX_WAIT = 7 * 86400
+GRACE = 10                 # seconds between asking a job to stop and killing it
+POLL = 2
+
+
+def heavy():
+    sys.dont_write_bytecode = True
+    loader = SourceFileLoader("heavy", str(HERE / "heavy"))
+    mod = module_from_spec(spec_from_loader("heavy", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def pueue(*args, check=True):
+    try:
+        r = subprocess.run(["pueue", "--color", "never", *args], capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit("macq: pueue is not installed. Run: brew install pueue")
+    if check and r.returncode:
+        if "socket" in r.stderr or "connect" in r.stderr.lower():
+            sys.exit("macq: the pueue daemon is not running. Run: brew services start pueue")
+        sys.exit(f"macq: pueue {args[0]} failed: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def snapshot():
+    """Groups and macq's tasks. Never print this raw: pueue includes each job's whole environment."""
+    d = json.loads(pueue("status", "--json"))
+    tasks = {t["id"]: t for t in d["tasks"].values() if t["group"] == GROUP}
+    return d["groups"], tasks
+
+
+def when(s):
+    if not s:
+        return None
+    s = re.sub(r"\.(\d{1,6})\d*", lambda m: "." + m[1].ljust(6, "0"), s.replace("Z", "+00:00"))
+    return datetime.fromisoformat(s)
+
+
+def span(sec):
+    sec = int(max(sec, 0))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{sec % 3600 // 60:02d}m"
+
+
+def seconds(text):
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", text)
+    if not text or not m:
+        raise argparse.ArgumentTypeError("use 90s, 30m, 2h or 1h30m")
+    h, mi, s = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + s
+
+
+def record(h, key):
+    return h.ROOT / "macq" / f"{key}.json"
+
+
+def key_of(text):
+    m = re.search(r"--key (\w+)", text)
+    return m and m[1]
+
+
+# ---------------------------------------------------------------- commands
+
+def submit(a):
+    words = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not words:
+        sys.exit("macq: nothing to run")
+    command = words[0] if len(words) == 1 else shlex.join(words)
+    h = heavy()
+    cpu, mem, _ = h.PROFILES[a.profile]
+    cpu, mem = a.cpu or min(cpu, h.CAP_CPU), a.mem or min(mem, h.CAP_MEM)
+    if mem > h.CAP_MEM or cpu > h.CAP_CPU:
+        sys.exit(f"macq: {cpu} cpu / {mem:g} GB is more than this Mac gives jobs ({h.CAP_CPU} cpu / {h.CAP_MEM:g} GB). "
+                 "Make the job smaller or run it on another machine.")
+    groups, tasks = snapshot()
+    if GROUP not in groups:
+        pueue("group", "add", GROUP, "--parallel", "50")     # heavy does the limiting, not pueue
+    for i in a.after or []:
+        if i not in tasks:
+            sys.exit(f"macq: no job {i} to wait for")
+    name = a.name or Path(words[0].split()[0]).name
+    inner = shlex.join([str(HERE / "macq"), "_run", "--key", secrets.token_hex(4), "-p", a.profile, "--cpu", str(cpu),
+                        "--mem", f"{mem:g}", "--time", str(a.time), "--", command])
+    args = ["add", "-p", "-g", GROUP, "-l", name]
+    for i in a.after or []:
+        args += ["--after", str(i)]
+    job = pueue(*args, "--", inner).strip()
+    print(f"job {job} submitted: {name} ({cpu} cpu, {mem:g} GB, limit {span(a.time)})")
+    if groups.get(GROUP, {}).get("status") == "Paused":
+        print("The queue is paused, so nothing starts until: macq resume")
+    print(f"macq wait {job}   (run this in the background to be told when it ends)")
+
+
+def states():
+    """[(id, name, state, detail, seconds)] for every macq job, plus jobs sent straight to heavy."""
+    h = heavy()
+    groups, tasks = snapshot()
+    paused = groups.get(GROUP, {}).get("status") == "Paused"
+    with h.locked():
+        ledger = h.load()
+        why = {j["id"]: h.blocked_by(j, ledger) for j in ledger if j["state"] == "wait"}
+    by_key = {key_of(j["cmd"]): j for j in ledger if key_of(j["cmd"])}
+    now, rows = datetime.now(timezone.utc), []
+    for i, t in sorted(tasks.items()):
+        (kind, info), = t["status"].items() if isinstance(t["status"], dict) else [(t["status"], {})]
+        job = by_key.pop(key_of(t["command"]), None)
+        start, end = when(info.get("start")), when(info.get("end"))
+        ran = ((end or now) - start).total_seconds() if start else 0
+        if kind == "Done":
+            res = info["result"]
+            code = res.get("Failed") if isinstance(res, dict) else None
+            if code is None:
+                state = {"Success": "COMPLETED", "Killed": "CANCELLED", "DependencyFailed": "SKIPPED"}.get(str(res), "FAILED")
+            else:
+                state = {124: "TIMEOUT", 137: "KILLED"}.get(code, "FAILED")
+            detail = [f"exit {code}"] if code else []
+            try:
+                saw = json.loads(record(h, key_of(t["command"])).read_text())
+                ran, detail = saw["ran"], detail + [f"peak {saw['peak']:.1f} of {saw['asked']:g} GB"]
+            except (OSError, ValueError):
+                pass
+            rows.append((i, t["label"], state, ", ".join(detail), ran))
+        elif kind == "Running" and job and job["state"] == "run":
+            rows.append((i, t["label"], "RUNNING", f"{job['cpu']} cpu, {job['mem']:g} GB", time.time() - job["since"]))
+        elif kind == "Running":
+            rows.append((i, t["label"], "PENDING", (job and why.get(job["id"])) or "starting", ran))
+        else:
+            deps = [d for d in t["dependencies"] if d in tasks and "Done" not in tasks[d]["status"]]
+            reason = f"after job {', '.join(map(str, deps))}" if deps else "queue paused: macq resume" if paused else kind.lower()
+            rows.append((i, t["label"], "PENDING", reason, (now - when(t["created_at"])).total_seconds()))
+    for j in ledger:
+        if not key_of(j["cmd"]):
+            state = "RUNNING" if j["state"] == "run" else "PENDING"
+            detail = why.get(j["id"]) or f"{j['cpu']} cpu, {j['mem']:g} GB"
+            rows.append(("-", Path(j["cwd"]).name[:18] + " (heavy)", state, detail, time.time() - j["since"]))
+    return h, ledger, paused, rows
+
+
+def queue(a):
+    h, ledger, paused, rows = states()
+    run = [j for j in ledger if j["state"] == "run"]
+    word = {1: "normal", 2: "high", 4: "critical"}.get(h.pressure(), "?")
+    live = [r for r in rows if r[2] in ("RUNNING", "PENDING")]
+    done = [r for r in rows if r not in live]
+    shown = live + (done if a.all else done[-5:])
+    if a.json:
+        print(json.dumps({
+            "isPaused": paused, "pressure": word, "freeGb": round(h.free_gb(), 1),
+            "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
+            "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
+            "jobs": [{"id": i if isinstance(i, int) else None, "name": name or "", "state": state, "detail": detail,
+                      "time": span(sec)} for i, name, state, detail, sec in shown]}))
+        return
+    print(f"in use {sum(j['cpu'] for j in run)}/{h.CAP_CPU} cpu, {sum(j['mem'] for j in run):g}/{h.CAP_MEM:g} GB"
+          f"   Mac: {h.free_gb():.1f} GB free, pressure {word}, {h.compressed():.0%} compressed")
+    if paused:
+        print("QUEUE PAUSED (pueue does this after a restart). To start it: macq resume")
+    if shown:
+        print(f"{'ID':>4}  {'NAME':24}  {'STATE':9}  {'TIME':>7}  DETAIL")
+    for i, name, state, detail, sec in shown:
+        print(f"{i:>4}  {(name or '')[:24]:24}  {state:9}  {span(sec):>7}  {detail}")
+
+
+def tail(i, lines):
+    d = json.loads(pueue("log", str(i), "--json", *(["--full"] if lines == 0 else ["--lines", str(lines)])))
+    return (d.get(str(i)) or {}).get("output", "").rstrip()
+
+
+def known(ids):
+    _, tasks = snapshot()
+    for i in ids:
+        if i not in tasks:
+            sys.exit(f"macq: no job {i}")
+    return tasks
+
+
+def log(a):
+    known([a.id])
+    print(tail(a.id, a.lines))
+
+
+def wait(a):
+    known(a.ids)
+    pueue("wait", "-q", *map(str, a.ids), check=False)
+    rows, worst = {r[0]: r for r in states()[3]}, 0
+    for i in a.ids:
+        _, name, state, detail, sec = rows[i]
+        print(f"job {i} {name}: {state} {detail} after {span(sec)}".replace("  ", " "))
+        print(tail(i, a.lines))
+        failed = re.match(r"exit (\d+)", detail)
+        code = int(failed[1]) if failed else 0 if state == "COMPLETED" else 1
+        worst = worst or code
+    sys.exit(worst)
+
+
+def cancel(a):
+    tasks = known(a.ids)
+    for i in a.ids:
+        status = tasks[i]["status"]
+        if "Done" in status:
+            print(f"job {i} had already finished")
+        elif "Running" in status or "Paused" in status:
+            pueue("kill", str(i))           # _guard sees its parent go and stops the command
+            print(f"job {i} cancelled")
+        else:
+            pueue("remove", str(i))
+            print(f"job {i} removed from the queue")
+
+
+def resume(_):
+    pueue("start", "-g", GROUP)
+    print("queue running")
+
+
+# ---------------------------------------------------------------- inside a job
+
+def _run(a):
+    """What pueue starts: wait for room in the shared budget, then run the command under _guard."""
+    os.environ.pop("HEAVYQ_JOB", None)      # set if this was submitted from inside another job
+    os.execv(HERE / "heavy", ["heavy", "run", "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
+                              "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--",
+                              str(HERE / "macq"), "_guard", "--key", a.key, "--mem", f"{a.mem:g}", "--", *a.cmd[-1:]])
+
+
+libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def footprint(pid):
+    """Bytes Activity Monitor would show for a process, 0 if it is gone or not ours."""
+    buf = ctypes.create_string_buffer(1024)
+    if libproc.proc_pid_rusage(pid, 0, buf):
+        return 0
+    return int.from_bytes(buf.raw[72:80], "little")     # rusage_info_v0.ri_phys_footprint
+
+
+def family(me):
+    """Everything in this process group, and every descendant that left it."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    rows = [tuple(map(int, line.split())) for line in out.splitlines()]
+    kids = {}
+    for pid, ppid, _ in rows:
+        kids.setdefault(ppid, []).append(pid)
+    found, todo = {pid for pid, _, pgid in rows if pgid == me}, [me]
+    while todo:
+        for pid in kids.get(todo.pop(), []):
+            found.add(pid)
+            todo.append(pid)
+    return found - {me}
+
+
+def _guard(a):
+    h, me, parent = heavy(), os.getpid(), os.getppid()
+    if os.getpgrp() != me:
+        os.setpgrp()
+    stop = {"why": None, "code": 0, "at": 0}
+    limit, peak, began = a.mem * 2**30, 0, time.time()
+
+    def halt(why, code):
+        if stop["why"] is None:
+            stop.update(why=why, code=code, at=time.time())
+            for pid in family(me):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+    signal.signal(signal.SIGTERM, lambda *_: halt("told to stop", 143))
+    child = subprocess.Popen(["/usr/sbin/taskpolicy", "-c", "utility", "/bin/zsh", "-c", a.cmd[-1]])
+    subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(child.pid)])      # no idle sleep mid-job
+    look = 0.2                              # look early once, so short jobs get a peak too
+    while True:
+        try:
+            code = child.wait(timeout=look)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        look = POLL
+        now = sum(map(footprint, family(me)))
+        peak = max(peak, now)
+        if os.getppid() != parent:
+            halt("cancelled", 143)
+        elif now > 2 * limit:
+            halt(f"using {now / 2**30:.1f} GB, over twice the {a.mem:g} GB it asked for", 137)
+        elif now > limit and (h.pressure() >= 2 or h.free_gb() < h.RESERVE_GB or h.compressed() > h.COMPRESSED_MAX):
+            halt(f"using {now / 2**30:.1f} GB of the {a.mem:g} GB it asked for, and the Mac is short on memory", 137)
+        if stop["why"] and time.time() - stop["at"] > GRACE:
+            for pid in family(me):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+    try:
+        path = record(h, a.key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"ran": time.time() - began, "peak": peak / 2**30, "asked": a.mem}))
+    except OSError:
+        pass
+    if stop["why"]:
+        for pid in family(me):              # anything that outlived the shell
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        print(f"macq: stopped: {stop['why']}", flush=True)
+        code = stop["code"]
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(required=True, metavar="COMMAND")
+    profiles = ["light", "build", "sim", "test", "ml"]
+    s = sub.add_parser("submit")
+    s.add_argument("-p", "--profile", choices=profiles, default="light")
+    s.add_argument("-n", "--name")
+    s.add_argument("--mem", type=float, help="GB")
+    s.add_argument("--cpu", type=int)
+    s.add_argument("--time", type=seconds, default="12h", help="longest it may run, like 90s, 30m, 2h")
+    s.add_argument("--after", type=int, action="append", metavar="ID", help="start once this job succeeds")
+    s.add_argument("cmd", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=submit)
+    s = sub.add_parser("queue")
+    s.add_argument("-a", "--all", action="store_true", help="every finished job, not only the last five")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=queue)
+    for name, fn, n in (("wait", wait, 20), ("log", log, 40)):
+        s = sub.add_parser(name)
+        s.add_argument("ids" if name == "wait" else "id", type=int, **({"nargs": "+"} if name == "wait" else {}))
+        s.add_argument("-n", "--lines", type=int, default=n, help="0 for all of it" if name == "log" else None)
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("cancel")
+    s.add_argument("ids", type=int, nargs="+")
+    s.set_defaults(fn=cancel)
+    sub.add_parser("resume").set_defaults(fn=resume)
+    for name, fn in (("_run", _run), ("_guard", _guard)):
+        s = sub.add_parser(name)
+        s.add_argument("--key")
+        s.add_argument("--mem", type=float)
+        if name == "_run":
+            s.add_argument("-p", "--profile")
+            s.add_argument("--cpu", type=int)
+            s.add_argument("--time", type=int)
+        s.add_argument("cmd", nargs=argparse.REMAINDER)
+        s.set_defaults(fn=fn)
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

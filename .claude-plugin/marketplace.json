@@ -1,0 +1,14 @@
+{
+  "name": "mac-queue",
+  "description": "Slurm-style job queue for your Mac, so parallel Claude Code sessions do not run it out of memory",
+  "owner": {
+    "name": "PEEKPerformer"
+  },
+  "plugins": [
+    {
+      "name": "mac-queue",
+      "source": "./",
+      "description": "Slurm-style job queue for your Mac, so parallel Claude Code sessions do not run it out of memory"
+    }
+  ]
+}
