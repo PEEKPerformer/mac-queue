@@ -15,6 +15,7 @@
     macq resume               start the queue again after a restart paused it
     macq stats [--days 7]     what the queue did, what it cost, and how the Mac fared
     macq learned              what the programs your sessions run take on this Mac, and which are held for it
+    macq setup                start pueue as a service that gives jobs their fair share of the CPUs
     macq health               whether all of it works; exits with 1 if not
     macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
@@ -31,11 +32,11 @@ Whoever sends a job sets its priority and says why. Anyone may move a waiting jo
 say why, and the session that sent it is told. A place the user gave a job stays.
 The times shown come from how long the same job took before in the same project.
 
-macOS has no hard memory limits, so each job is watched instead: it is killed
-if it passes what it asked for while the Mac is short on memory, or passes twice
-what it asked for at any time.
+macOS has no hard memory limits, so each job is watched instead. One that takes more
+than it asked for goes on, and counts with what it takes; it is stopped only if the
+Mac is about to run out of memory, or if it runs away.
 """
-import argparse, ctypes, fcntl, json, os, re, secrets, shlex, shutil, signal, subprocess, sys, time, traceback
+import argparse, ctypes, fcntl, json, math, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time, traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
@@ -53,6 +54,7 @@ import events  # noqa: E402
 import forecast  # noqa: E402
 import gates  # noqa: E402
 import machines  # noqa: E402
+import service  # noqa: E402
 
 GROUP = "macq"
 MAX_WAIT = 7 * 86400
@@ -76,14 +78,18 @@ def heavy(on=None):
 
 def pueue(*args, check=True):
     try:
-        r = subprocess.run(["pueue", "--color", "never", *args], capture_output=True, text=True, timeout=None if args[0] == "wait" else 15)
+        # Into files, not pipes: if this process is cut off, pueue would crash on the closed pipe.
+        with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
+            r = subprocess.run(["pueue", "--color", "never", *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=None if args[0] == "wait" else 15)
+            out.seek(0), err.seek(0)
+            r.stdout, r.stderr = out.read(), err.read()
     except subprocess.TimeoutExpired:
-        sys.exit("macq: pueue hangs. Run the command directly this once, and tell the user: brew services restart pueue")
+        sys.exit("macq: pueue hangs. Run the command directly this once, and tell the user: macq setup")
     except FileNotFoundError:
         sys.exit("macq: pueue is not installed. Run: brew install pueue")
     if check and r.returncode:
         if "socket" in r.stderr or "connect" in r.stderr.lower():
-            sys.exit("macq: the pueue daemon is not running. Run: brew services start pueue")
+            sys.exit("macq: the pueue daemon is not running. Run: macq setup")
         sys.exit(f"macq: pueue {args[0]} failed: {(r.stderr or r.stdout).strip()}")
     return r.stdout
 
@@ -783,6 +789,23 @@ def board(a):
     print("\n".join(map(shown_post, for_here(board_now()))) or "Nothing is posted.")
 
 
+def setup(a):
+    """Puts our own service in place of `brew services`. Not while jobs run: the daemon takes them down with it."""
+    r = subprocess.run(["pueue", "status", "--json"], capture_output=True, text=True, timeout=15) if shutil.which("pueue") else None
+    if r and r.returncode == 0:
+        busy = [t["label"] or str(t["id"]) for t in json.loads(r.stdout)["tasks"].values() if "Running" in t["status"] or "Paused" in t["status"]]
+        if busy and not a.force:
+            sys.exit(f"macq: jobs are running or waiting ({', '.join(busy[:6])}). Try again when they are done, or lose them with --force.")
+    try:
+        service.install()
+    except RuntimeError as e:
+        sys.exit(f"macq: {e}")
+    pueue("group", "add", GROUP, "--parallel", "50", check=False)
+    pueue("start", "-g", GROUP, check=False)
+    print("pueue runs as a service of mac-queue now and starts when you log in")
+    events.log("setup")
+
+
 def switch(a):
     path = saved("off")
     if a.command == "off":
@@ -802,7 +825,7 @@ def learned(_):
     words = {"huge": "always queued", "heavy": "queued while memory is short", "light": "never held", "server": "runs on and on, never held"}
     print(f"{'PROGRAM':34}  {'LOOKS':>5}  {'GB':>5}  {'CPU':>4}")
     for name, one in sorted(known.items(), key=lambda kv: -kv[1]["gb"])[:40]:
-        print(f"{name[:34]:34}  {len(one['seen']):>5}  {one['gb']:>5.1f}  {one['cpu']:>4.1f}  {words.get(one.get('is'), '')}")
+        print(f"{name[:34]:34}  {len(one['seen']):>5}  {one['gb']:>5.1f}  {'' if one['cpu'] is None else format(one['cpu'], '.1f'):>4}  {words.get(one.get('is'), '')}")
 
 
 def read_whole(name):
@@ -847,11 +870,13 @@ def problems():
     try:
         r = subprocess.run(["pueue", "status", "--json"], capture_output=True, text=True, timeout=10)
         if r.returncode:
-            found.append("pueue does not answer, so nothing is queued: brew services start pueue")
+            found.append("pueue does not answer, so nothing is queued: macq setup")
     except FileNotFoundError:
         found.append("pueue is not installed: brew install pueue")
     except subprocess.TimeoutExpired:
-        found.append("pueue hangs: brew services restart pueue")
+        found.append("pueue hangs: macq setup")
+    if not found and not machines.TEST and not service.is_loaded():
+        found.append("pueue runs as a background service, so jobs get the CPUs last, up to six times slower on a busy Mac: macq setup")
     lock = heavy().ROOT / "lock"
     if lock.exists():
         with open(lock) as f:
@@ -952,6 +977,10 @@ def stats(a):
             for name, size in s["top"].items():
                 most[name] = most.get(name, 0) + size
         print(f"          largest {'under pressure' if tight else 'users'}: " + ", ".join(f"{n} {v / len(tight or looks):.1f} GB" for n, v in sorted(most.items(), key=lambda kv: -kv[1])[:5]))
+    woke = of("display")
+    if woke:
+        freed = sum(max(0, e["before"] - e["after"]) for e in woke)
+        print(f"          memory piled up behind the sleeping display {len(woke)} times; waking it freed {freed:.0f} GB")
     for e in of("restart"):
         s = e["last"]
         print(f"\n{'CRASH' if e['crashed'] else 'Restart'}   {datetime.fromtimestamp(e['last_seen']):%a %d %b %H:%M}. The last look, at most a minute or two before: pressure {s['pressure']}, {s['free']} GB free, "
@@ -1034,13 +1063,30 @@ def started(h, key, on):
     events.log("started", key=key, on=on, waited=round(time.time() - sent / 1e9) if sent else None, waits=waits or None, wasted=wasted or None, crowded=crowded or None)
 
 
+def rebook(h, gb, over):
+    """Books what a job really takes, so that the others make room for it. Returns the most any running job is over what it asked for."""
+    path = h.ROOT / "jobs" / f"{os.environ.get('HEAVYQ_JOB')}.json"
+    try:
+        with h.locked():
+            jobs = [j for j in h.load() if j["state"] == "run"]
+            for job in jobs:
+                if job["id"] == path.stem and gb > job["mem"]:
+                    job.update(mem=round(gb * 1.1, 1), over=round(over, 2))
+                    h.save(job)
+            return max((j.get("over", 0) for j in jobs if j["id"] != path.stem), default=0)
+    except OSError:
+        return 0
+
+
 def _guard(a):
     h, me, parent = heavy(), os.getpid(), os.getppid()
     if os.getpgrp() != me:
         os.setpgrp()
     stop = {"why": None, "code": 0, "at": 0}
     limit, peak, sims, began = a.mem * 2**30, 0, 0, time.time()
-    has_sim = "sim" in (about(h, a.key).get("locks") or [])
+    known, ram, tight = about(h, a.key), h.sysctl("hw.memsize") / 2**30, 0
+    has_sim = "sim" in (known.get("locks") or [])
+    booked = known.get("mem", a.mem)
     started(h, a.key, "mac")
 
     def halt(why, code):
@@ -1053,7 +1099,9 @@ def _guard(a):
                     pass
 
     signal.signal(signal.SIGTERM, lambda *_: halt("told to stop", 143))
-    child = subprocess.Popen(["/usr/sbin/taskpolicy", "-c", "utility", "/bin/zsh", "-c", a.cmd[-1]])
+    # A job runs like any other command. Only one that keeps out of the user's way anyway takes what CPU time is left.
+    behind = ["/usr/sbin/taskpolicy", "-c", "utility"] if known.get("priority", 50) < gates.BACKGROUND or known.get("tonight") else []
+    child = subprocess.Popen([*behind, "/bin/zsh", "-c", a.cmd[-1]])
     subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(child.pid)])      # no idle sleep mid-job
     look = 0.2                              # look early once, so short jobs get a peak too
     while True:
@@ -1068,10 +1116,15 @@ def _guard(a):
         sims = max(sims, simulators()) if has_sim else 0
         if os.getppid() != parent:
             halt("cancelled", 143)
-        elif now > 2 * limit:
-            halt(f"using {now / 2**30:.1f} GB, over twice the {a.mem:g} GB it asked for", 137)
-        elif now > limit and (h.pressure() >= 2 or h.free_gb() < h.RESERVE_GB or h.compressed() > h.COMPRESSED_MAX):
-            halt(f"using {now / 2**30:.1f} GB of the {a.mem:g} GB it asked for, and the Mac is short on memory", 137)
+        elif now > min(limit, booked * 2**30 * 1.05):
+            over = max(0, now / 2**30 - a.mem)
+            worst = rebook(h, now / 2**30, over)
+            booked = max(booked, now / 2**30)
+            level = gates.danger(h)
+            tight = tight + 1 if level else 0
+            why = gates.too_much(now / 2**30, a.mem, ram, level if tight >= 3 else 0, over >= worst)
+            if why:
+                halt(f"using {now / 2**30:.1f} GB of the {a.mem:g} GB it asked for, {why}", 137)
         if stop["why"] and time.time() - stop["at"] > GRACE:
             for pid in family(me):
                 try:
@@ -1097,6 +1150,8 @@ def _guard(a):
             except (ProcessLookupError, PermissionError):
                 pass
         print(f"macq: stopped: {stop['why']}", flush=True)
+        if stop["code"] == 137:
+            print(f"macq: to send it again, ask for --mem {math.ceil(peak / 2**30 * 1.3)}", flush=True)
         code = stop["code"]
     sys.exit(code if code >= 0 else 128 - code)
 
@@ -1246,6 +1301,9 @@ def main():
         sub.add_parser(name).set_defaults(fn=switch)
     for name, fn in (("health", health), ("learned", learned), ("_event", _event), ("_sample", _sample)):
         sub.add_parser(name).set_defaults(fn=fn)
+    s = sub.add_parser("setup")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=setup)
     s = sub.add_parser("stats")
     s.add_argument("--days", type=int, default=7)
     s.set_defaults(fn=stats)

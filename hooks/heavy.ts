@@ -13,7 +13,7 @@ const SOMETIMES = new Set([
   'ffmpeg', 'pytest', 'HandBrakeCLI', 'openscad', 'jest', 'vitest', 'tsc', 'playwright test', 'npm test',
 ])
 const QUICK = new Set(['-version', '--version', '-list', '-showsdks', '-showBuildSettings', '-showdestinations', '--show-bin-path', '-h', '-help', '--help'])
-const WRAPPERS = new Set(['nohup', 'time', 'nice', 'env', 'command', 'exec', 'caffeinate', 'npx', 'uvx', 'bunx', 'sudo', 'timeout', 'gtimeout', 'then', 'do', 'else', '!', '{'])
+const WRAPPERS = new Set(['nohup', 'time', 'nice', 'env', 'command', 'exec', 'caffeinate', 'npx', 'uvx', 'bunx', 'sudo', 'timeout', 'gtimeout', 'xargs', 'then', 'do', 'else', '!', '{'])
 
 /** The command line as lists of words, one per program started. */
 export function parts(command: string): string[][] {
@@ -55,7 +55,7 @@ export function parts(command: string): string[][] {
 }
 
 /** What lib/programs.py has made of a program on this Mac, by the names `names` gives. */
-export type Learned = Record<string, { gb: number; cpu: number; is: 'huge' | 'heavy' | 'light' | 'server' | null }>
+export type Learned = Record<string, { gb: number; cpu: number | null; is: 'huge' | 'heavy' | 'light' | 'server' | null }>
 
 const VIDEO = /\.(mp4|mov|mkv|webm|avi|m4v|gif)$/i
 
@@ -164,7 +164,7 @@ export async function findHeavy(
     if (known?.is === 'light' || known?.is === 'server') continue
     const maybe = listed ?? (known ? seen! : null)
     if (maybe === null || isSmall(maybe, rest)) continue
-    const takes = known ? `${maybe} takes about ${known.gb} GB${known.cpu >= 1 ? ` and ${known.cpu} CPUs` : ''} on this Mac` : ''
+    const takes = known ? `${maybe} takes about ${known.gb} GB${(known.cpu ?? 0) >= 1 ? ` and ${known.cpu} CPUs` : ''} on this Mac` : ''
     if (known?.is === 'huge') return { program: maybe, why: takes, part, isSure: false }
     if (await isShortOnMemory()) {
       const why = `The Mac is short on memory, ${takes === '' ? '' : `and ${takes}, `}so ${maybe} should wait its turn`

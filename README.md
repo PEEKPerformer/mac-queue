@@ -17,10 +17,14 @@ You need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.287 or later.
 
 ```bash
 brew install pueue
-brew services start pueue
 claude plugin marketplace add PEEKPerformer/mac-queue
 claude plugin install mac-queue@mac-queue
 ```
+
+Then, in a new Claude Code session, ask Claude to run `macq setup`. It starts
+[pueue](https://github.com/Nukesor/pueue) as a service. Do not use `brew services` for that: macOS
+gives background services, and all they start, the CPUs last. On a busy Mac jobs ran six times slower
+that way.
 
 If Claude asks for permission each time it uses the queue, add `Bash(macq:*)` to the allowed
 tools with `/permissions`.
@@ -80,6 +84,7 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
 | `macq stats` | Sums up the last days: jobs, waiting, what the mod costs, how the Mac fared |
+| `macq setup` | Starts pueue as a service of its own, or repairs it |
 | `macq health` | Says whether everything works; exits with 1 if not |
 | `macq off`, `macq on` | Has every session stand aside at once, or join in again |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
@@ -132,6 +137,10 @@ both.
   waits for CPUs at all, since work outside the queue does not wait either.
 - **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
   the memory it took before, with some to spare. It is still stopped only at the limit it asked for.
+- **A queued job is not a slower job.** It runs like any other command. Only jobs with a priority under
+  30 and those for the night take what CPU time is left over.
+- **Small jobs do not cut in.** If the job in front only waits for CPUs, those behind it leave the next
+  free ones to it.
 - **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.
 
 ## What it learns
@@ -255,6 +264,16 @@ quick command was refused, an estimate was far off, a message made no sense. The
 Notes stay on your Mac, in `~/Library/Application Support/mac-queue/notes.jsonl`. If one describes a
 bug in mac-queue, please [open an issue](https://github.com/PEEKPerformer/mac-queue/issues) with it.
 
+## The sleeping display
+
+If a program keeps drawing while the display sleeps, macOS can hold on to every frame, even after the
+program has ended. Browser tests with WebKit filled 60 GB that way in one night on a Mac with 16 GB,
+which brings it close to a crash. All of it was freed within seconds of the display waking.
+
+So when memory piles up behind a sleeping display, the queue wakes it. If that frees memory, the
+display stays on for ten minutes; if not, it goes back to sleep and is left alone for an hour. Set
+`MACQ_WAKE=off` to turn this off. With the lid closed there is no display to wake.
+
 ## If something goes wrong
 
 The mod sees every prompt and every shell command in every session, so it is built to get out of
@@ -288,7 +307,8 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `bin/heavy` decides when a job may start. It keeps a ledger in `~/.cache/heavyq`.
 - `bin/macq` joins the two and watches each job's memory.
 - `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
-- `lib/programs.py` learns what programs take.
+- `lib/programs.py` learns what programs take, `lib/display.py` wakes the display, and `lib/service.py`
+  runs pueue.
 - `lib/forecast.py` estimates times. It takes the middle of the last five runs that worked, for the
   same command in the same project, and counts all git worktrees of a project as one.
 - `hooks/register.tsx` is the mod: the block, the line above the prompt and the pane.
@@ -296,9 +316,9 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 
 ## Limits
 
-- macOS has no hard memory limits like Linux cgroups. `macq` checks each job every two seconds
-  and kills it at twice the memory it asked for, or as soon as it goes over while the Mac is
-  short on memory. A very fast leak can get past that.
+- macOS has no hard memory limits like Linux cgroups. `macq` looks at each job every two seconds. One
+  that takes more than it asked for goes on, and the others make room for it. It is stopped only when
+  the Mac is about to run out of memory, or when it runs away. A very fast leak can get past that.
 - A job keeps the Mac from idle sleep. Closing the lid still stops it.
 - pueue saves each job's environment, API keys included, in
   `~/Library/Application Support/pueue`. Do not share that folder or the output of
@@ -315,6 +335,7 @@ claude plugin validate .
 claude plugin test .
 python3 tests/test_forecast.py
 python3 tests/test_programs.py
+python3 tests/test_safety.py
 tests/test_queue.sh
 ```
 

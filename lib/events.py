@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import display
 import gates
 import programs
 from machines import ROOT, TEST
@@ -103,8 +104,12 @@ def sample(running):
         "free": round(int(free) / 100 * int(size) / 2**30, 1), "compressed": round(int(used) / max(1, int(limit)), 3),
         "swap": round(float(swapped[1]) / 1024, 1) if swapped else 0, "disk": round(disk.f_bavail * disk.f_frsize / 1e9),
         "load": float(load.strip("{} ").split()[0]), "battery": int(battery[1]) if battery else None,
-        "power": battery[2] if battery else None, "awake": gates.stays_on()[1], "claude": claude, "top": top, "jobs": running,
+        "power": battery[2] if battery else None, "awake": gates.stays_on()[1], "display": display.asleep(), "claude": claude, "top": top, "jobs": running,
     }
+
+
+def compressed_gb():
+    return int(_sysctl("vm.compressor.pages_compressed")[0]) * os.sysconf("SC_PAGE_SIZE") / 2**30
 
 
 def last_sample():
@@ -136,6 +141,9 @@ def take_sample(running):
         name = f"samples-{datetime.now():%Y-%m-%d}.jsonl"
         new_day = not (FOLDER / name).exists()
         _append(name, now, must_last=True)
+        woke = display.tend(ROOT / "display.json", compressed_gb, int(_sysctl("hw.memsize")[0]) / 2**30, gates.away)
+        if woke:
+            log("display", before=round(woke[0], 1), after=round(woke[1], 1))
         return "new day" if new_day else True
 
 

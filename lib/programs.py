@@ -13,7 +13,7 @@ ENOUGH = 3                      # looks before a program is judged
 SERVER_S = 1800                 # what runs this long and mostly idles is a server or a watcher: it never ends, so it cannot be queued
 SHELLS = {"sh", "bash", "zsh", "dash", "fish"}
 RUNNERS = {"python", "node", "ruby", "perl", "java", "deno", "bun", *SHELLS}
-WRAPPERS = {"nohup", "time", "nice", "env", "caffeinate", "npx", "uvx", "bunx", "uv", "sudo", "timeout", "gtimeout", "taskpolicy", "login"}
+WRAPPERS = {"nohup", "time", "nice", "env", "caffeinate", "npx", "uvx", "bunx", "uv", "sudo", "timeout", "gtimeout", "taskpolicy", "login", "xargs"}
 SERVES = {"dev", "serve", "server", "start", "watch", "preview", "mcp", "lsp"}
 
 
@@ -77,7 +77,7 @@ def look(processes):
 
 def high(values):
     """What it takes when it is at work: the upper quarter, as a look may catch it starting up."""
-    return sorted(values)[len(values) * 3 // 4] if values else 0
+    return sorted(values)[len(values) * 3 // 4] if values else None
 
 
 def judge(name, one, ram_gb, cpus):
@@ -90,7 +90,7 @@ def judge(name, one, ram_gb, cpus):
         return None
     if one["gb"] >= ram_gb / 4:
         return "huge"
-    if one["gb"] >= max(1, ram_gb / 16) or one["cpu"] >= cpus / 2 and one["gb"] >= 0.5:
+    if one["gb"] >= max(1, ram_gb / 16) or (one["cpu"] or 0) >= cpus / 2 and one["gb"] >= 0.5:
         return "heavy"
     # Calling a program light takes more: one that is starved for CPUs looks small.
     return "light" if len(fair) >= 2 * ENOUGH and max(look[0] for look in seen) < 0.5 and max(look[1] for look in fair) < 1.5 else None

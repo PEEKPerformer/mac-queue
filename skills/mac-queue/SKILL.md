@@ -43,7 +43,7 @@ The queue is there so that sessions get more done at once, not less. An idle Mac
 | test: xcodebuild test | 4 | 5 | Xcode and simulator |
 | ml: Whisper, Cellpose, local models | 4 | 6 | ML |
 
-For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs: it is killed at twice its `--mem`, or as soon as it passes `--mem` while the Mac is short on memory (state KILLED, exit 137). `--time` defaults to 12h (state TIMEOUT, exit 124).
+For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs. One that takes more goes on, and the queue makes room for it; it is stopped only when the Mac is about to run out of memory or the job runs away (state KILLED, exit 137, and its log says what to ask for). `--time` defaults to 12h (state TIMEOUT, exit 124).
 
 ## Other machines
 

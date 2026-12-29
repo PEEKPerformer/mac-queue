@@ -81,6 +81,30 @@ def stays_on():
     return f"sleeps when the lid is closed or nobody uses it{low}", "sleeps" + mark
 
 
+def danger(h):
+    """How the Mac is doing for memory: 0 well, 1 tight, 2 about to go down. h is bin/heavy."""
+    ram = h.sysctl("hw.memsize") / 2**30
+    if h.pressure() >= 4 or h.compressed() > h.COMPRESSED_MAX or h.free_gb() < ram / 10:
+        return 2
+    return 1 if h.pressure() >= 2 or h.free_gb() < h.RESERVE_GB else 0
+
+
+def too_much(used, asked, ram, level, is_worst=True):
+    """Why a job that took more memory than it asked for has to stop, or None. All in GB.
+
+    Asking for too little is a wrong guess and no crime: the work done so far is worth more than the guess.
+    """
+    if used <= asked:
+        return None
+    if used > ram / 2:
+        return "more than half the memory of this Mac"
+    if level == 2 and is_worst:
+        return "and the Mac is about to run out of memory"
+    if level == 1 and used > 2 * asked and used - asked > ram / 8:
+        return "and the Mac is short on memory"
+    return None
+
+
 def for_mac(priority, tonight):
     if priority > 100:                  # the user put it first
         return None

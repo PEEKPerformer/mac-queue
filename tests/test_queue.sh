@@ -8,7 +8,7 @@ if [[ -z $1 ]]; then
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
-export HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
+export MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
@@ -33,7 +33,7 @@ order)
   b2=$(sub -n build2 -p build --mem 1 --cpu 1 -- echo second)
   sleep 1.5
   ok "second build waits for the lock" "$($MACQ queue | grep build2)" "PENDING*lock xcode"
-  ok "good job" "$($MACQ wait $good; echo code=$?)" "COMPLETED*a b 2*mac-queue*code=0"
+  ok "good job" "$($MACQ wait $good; echo code=$?)" "COMPLETED*a b 2*${PWD:t}*code=0"
   ok "separate words keep their quoting" "$($MACQ wait $words)" 'two  spaces $HOME'
   ok "failing job passes its code on" "$($MACQ wait $bad; echo code=$?)" "FAILED exit 3*code=3"
   ok "dependent job runs" "$($MACQ wait $dep)" "COMPLETED*after"
@@ -45,19 +45,19 @@ order)
   ok "blocks are counted" "$($MACQ blocks)" "swift build*1*1*4s*skipped*swift build -c x"
   ok "only you can read them" "$(stat -f %Lp $D/q/blocks.jsonl)" "600"
   CLAUDECODE=1 $MACQ note --job $bad 'Refused `swift build --show-bin-path`, which only prints a path.' >/dev/null; $MACQ note second one >/dev/null
-  ok "a note keeps its job and its words" "$($MACQ notes)" "1. *a session in mac-queue, version*about job $bad bad, FAILED, priority 50, exit 3*Refused \`swift build --show-bin-path\`, which*2. *you*second one"
+  ok "a note keeps its job and its words" "$($MACQ notes)" "1. *a session in ${PWD:t}, version*about job $bad bad, FAILED, priority 50, exit 3*Refused \`swift build --show-bin-path\`, which*2. *you*second one"
   ok "a closed note is gone" "$($MACQ notes --done 1; $MACQ notes; $MACQ queue --json | jq .notes)" "note 1 closed*2. *second one*1"
   ok "a queue that is down says so" "$(PUEUE_CONFIG_PATH=$D/none.yml $MACQ queue --json 2>&1; echo code=$?)" "code=1"
   ok "too big is refused" "$($MACQ submit --mem 40 -- true 2>&1)" "another machine" ;;
 limits)
   slow=$(sub -n slow --mem 0.5 --time 2s -- sleep 30)
-  hog=$(sub -n hog --mem 0.1 -- ${EAT/SECS/25})
-  tight=$(HEAVYQ_COMPRESSED=0.9 sub -n tight --mem 0.2 -- ${EAT/SECS/25})
-  fine=$(sub -n fine --mem 0.2 -- ${EAT/SECS/5})
+  hog=$(sub -n hog --mem 0.1 -- "python3 -c 'import os; b=os.urandom(1<<20)*300; print(1, file=open(\"$D/ate\", \"w\")); os.system(\"$(hold hog)\")'")
+  tight=$(HEAVYQ_COMPRESSED=0.9 sub -n tight --mem 0.2 -- ${EAT/SECS/99})
   ok "time limit" "$($MACQ wait $slow; echo code=$?)" "TIMEOUT*code=124"
-  ok "twice its memory is killed" "$($MACQ wait $hog; echo code=$?)" "KILLED*over twice*code=137"
-  ok "over its memory on a tight Mac is killed" "$($MACQ wait $tight; echo code=$?)" "KILLED*short on memory*code=137"
-  ok "over its memory on a roomy Mac is left alone" "$($MACQ wait $fine)" "COMPLETED*peak 0.3 of 0.2 GB" ;;
+  until $MACQ queue | grep -q 'hog .*1 cpu, 0.[3-9] GB'; do sleep 0.3; done
+  ok "a job over its memory goes on and counts with what it takes" "$($MACQ queue | grep hog)" "RUNNING"; go hog
+  ok "and what it did is not lost" "$($MACQ wait $hog; echo code=$?)" "COMPLETED*of 0.1 GB*code=0"
+  ok "it is stopped when the Mac is about to run out" "$($MACQ wait $tight; echo code=$?)" "KILLED*about to run out of memory*ask for --mem 1*code=137" ;;
 priority)
   export HEAVYQ_CPU=1
   agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
@@ -181,13 +181,18 @@ room)
   held() { until $MACQ queue | grep -q " $1 .*PENDING.*\(budget\|busy\|lock\)"; do sleep 0.3; done; $MACQ queue | grep " $1 " }
   cpu=$(sub -n cpu --cpu 2 --mem 0.5 -- echo ran); ok "busy CPUs hold a job" "$(held cpu)" "PENDING*busy CPUs"
   soon=$(HEAVYQ_STAGGER=9999 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n soon --cpu 2 --mem 0.5 -- echo ran); ok "nothing over the budget starts right behind another" "$(held soon)" "PENDING*busy CPUs"
-  tight=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 sub -n tight --cpu 2 --mem 0.5 -- echo ran); ok "nor without the memory for it" "$(held tight)" "PENDING*budget"
-  none=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 sub -n none --mem 1.8 -- echo ran); ok "all the less over the memory budget" "$(held none)" "PENDING*budget"
-  $MACQ cancel $cpu $soon $tight $none >/dev/null; export HEAVYQ_STAGGER=0
+  $MACQ cancel $cpu $soon >/dev/null
+  tight=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 sub -n tight --cpu 2 --mem 0.5 -- echo ran); ok "nor without the memory for it" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 held tight)" "PENDING*budget"
+  $MACQ cancel $tight >/dev/null
+  none=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 sub -n none --mem 1.8 -- echo ran); ok "all the less over the memory budget" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 held none)" "PENDING*budget"
+  $MACQ cancel $none >/dev/null; export HEAVYQ_STAGGER=0
   ok "idle CPUs let it start" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n idle --cpu 2 --mem 0.5 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "over the memory budget it starts if the memory is there" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n big --mem 2 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "a small job does not mind busy CPUs" "$($MACQ wait $(HEAVYQ_ROOM=9 sub -n little --mem 0.2 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "and none waits for CPUs for ever" "$($MACQ wait $(HEAVYQ_PATIENCE=3 HEAVYQ_ROOM=0.1 sub -n starve --cpu 2 --mem 0.4 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
+  head=$(HEAVYQ_ROOM=9 sub -n head --cpu 2 --mem 0.4 -- echo ran); held head >/dev/null; cut=$(HEAVYQ_ROOM=9 sub -n cut --cpu 1 --mem 0.1 -- echo ran)
+  ok "a small job does not take the CPUs a job ahead waits for" "$(held cut)" "PENDING*kept for a job ahead"; $MACQ cancel $head >/dev/null
+  ok "and goes once that job is gone" "$($MACQ wait $cut)" "COMPLETED"
   crowd=$(HEAVYQ_PATIENCE=6 HEAVYQ_ROOM=9 sub -n crowd --cpu 2 --mem 0.4 -- echo ran); $MACQ wait $crowd >/dev/null; (HEAVYQ_ROOM=9 sub -n fresh --mem 0.1 -- sleep 20 >/dev/null); running fresh; lost=$(HEAVYQ_STAGGER=12 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n lost --cpu 2 --mem 0.4 -- echo ran); $MACQ wait $crowd $lost >/dev/null; go first; $MACQ wait $first >/dev/null
   ok "waiting for nothing is on record" "$(jq -c 'select(.wasted) | .wasted' $D/q/events-*.jsonl | head -1) $(jq -c 'select(.crowded) | .crowded' $D/q/events-*.jsonl | head -1)" ":*[1-9]*"
   ok "and in the stats" "$($MACQ stats)" "Wasted*of waiting while the Mac had room*more while the memory was there"

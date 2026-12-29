@@ -199,6 +199,10 @@ def blocked_by(me, jobs):
     mem = CAP_MEM - ahead_mem - sum(j["mem"] for j in running)
     over_mem, over_cpu = me["mem"] > mem, me["cpu"] > cpu
     if over_mem or over_cpu:
+        # A job ahead that only waits for CPUs gets the next ones: small jobs that slip past it one by one would keep it out.
+        taken, left = {lock for j in running for lock in j["locks"]}, CAP_MEM - sum(j["mem"] for j in running)
+        if any("sent" in j and not taken & set(j["locks"]) and j["mem"] <= left and time.time() - j["since"] < PATIENCE_S + 30 for j in ahead):
+            return "busy CPUs (kept for a job ahead)"
         # Beyond the budget everything has to be really there: idle CPUs, and memory for this job and those in front.
         just_started = any(time.time() - j["since"] < STAGGER_S for j in running)
         patient = time.time() - me["since"] > PATIENCE_S
@@ -274,7 +278,7 @@ def run(a):
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
                 try:
-                    child = subprocess.Popen(["nice", "-n", "10", *cmd], start_new_session=True, env=env)
+                    child = subprocess.Popen(["nice", "-n", "0" if me["priority"] >= 50 else "10", *cmd], start_new_session=True, env=env)
                 except OSError as e:
                     drop(me)
                     sys.exit(f"heavy: {e}")
