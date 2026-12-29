@@ -117,6 +117,10 @@ If you are asked to improve the queue, start with `macq notes` and `macq blocks`
 
 `macq health` says what is wrong, `macq stats` what the queue and the Mac did over the last days, with the last look before each crash. If a command says that pueue hangs or does not answer, run your work directly and tell the user. `macq off` makes every session on the Mac ignore the queue; that is for the user to decide, unless nothing works any more.
 
+## If a command of yours was stopped
+
+mac-queue stops a command outside the queue only when it takes over half the Mac's memory, keeps growing and the Mac is running out. You are told in a post. Find the cause before you run it again: fewer items at once, one browser per page, no WebKit while the display sleeps. Do not turn the protection off.
+
 ## Rules
 
 - A job that waits is working as intended. Report the reason from `macq queue`; do not run the command outside the queue to get around it.

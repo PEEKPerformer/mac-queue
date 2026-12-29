@@ -16,6 +16,7 @@ from pathlib import Path
 import display
 import gates
 import programs
+import runaway
 from machines import ROOT, TEST
 
 FOLDER = Path(TEST) if TEST else Path.home() / "Library/Application Support/mac-queue"
@@ -122,7 +123,7 @@ def last_sample():
     return None
 
 
-def take_sample(running):
+def take_sample(running, level=None, tell=None):
     """One session does it for all: the first to find the last one a minute old."""
     ROOT.mkdir(parents=True, exist_ok=True)
     mark = ROOT / "sampled"
@@ -142,6 +143,8 @@ def take_sample(running):
         new_day = not (FOLDER / name).exists()
         _append(name, now, must_last=True)
         woke = display.tend(ROOT / "display.json", compressed_gb, int(_sysctl("hw.memsize")[0]) / 2**30, gates.away)
+        if level and tell:
+            runaway.check(ROOT / "growth.json", lambda: users()[2], level, gates.ram_gb(), tell)
         if woke:
             log("display", before=round(woke[0], 1), after=round(woke[1], 1))
         return "new day" if new_day else True

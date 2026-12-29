@@ -105,6 +105,10 @@ def too_much(used, asked, ram, level, is_worst=True):
     return None
 
 
+def ram_gb():
+    return float(os.environ.get("MACQ_RAM") or os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30)
+
+
 def for_mac(priority, tonight):
     if priority > 100:                  # the user put it first
         return None

@@ -212,7 +212,7 @@ async function readBoard($: EngineInterface, isTurnStart: boolean) {
 
   const lines = [
     ...fresh.map(post =>
-      `Post ${post.n}, from ${post.by.user ? 'the user' : `a Claude session in ${post.by.from}`}, about this ` +
+      `Post ${post.n}, from ${post.by.user ? 'the user' : post.by.session === null ? 'mac-queue itself' : `a Claude session in ${post.by.from}`}, about this ` +
       `${post.isProject ? 'project' : 'Mac'}, written ${post.at}, holds until ${post.until}: "${post.text}"`),
     ...over.map(post => `Post ${post.n} was taken down, it no longer holds: "${post.text}"`),
   ]

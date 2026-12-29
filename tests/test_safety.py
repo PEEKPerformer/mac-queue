@@ -1,8 +1,9 @@
-import sys, tempfile, unittest
+import itertools, os, sys, tempfile, time, unittest
+from unittest import mock
 from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-import display, gates
+import display, gates, runaway
 
 class Display(unittest.TestCase):
     """One entry a minute: (is the display asleep, GB compressed, GB compressed once it is awake)."""
@@ -32,5 +33,55 @@ class TooMuch(unittest.TestCase):
             self.assertEqual(bool(gates.too_much(used, asked, 16, level)), stops, (used, asked, level))
     def test_only_the_worst_goes(self):
         self.assertIsNone(gates.too_much(3, 2, 16, 2, is_worst=False))
+
+GB = 2**30
+
+@mock.patch.object(runaway, "CLOSE_FOR_S", 0.2)
+class Runaway(unittest.TestCase):
+    def test_whose_helper(self):
+        paths = {5: "/Users/x/Library/Caches/pw/webkit-1/Playwright.app/Contents/MacOS/Playwright", 7: "/Users/x/Library/Caches/pw/webkit-1/com.apple.WebKit.GPU.xpc/Contents/MacOS/g",
+                 8: "/System/Library/Frameworks/WebKit.framework/x.xpc/g", 9: "/Applications/Figma.app/x"}
+        every = {1: (0, 9, 0, 0, ["/sbin/launchd"]), 2: (1, 9, 0, GB, ["/x/claude"]), 3: (2, 9, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 9, 0, GB, ["node"]), 5: (4, 9, 0, GB, ["Playwright"]),
+                 7: (1, 9, 0, 8 * GB, ["g"]), 8: (1, 9, 0, 3 * GB, ["g"]), 9: (1, 9, 0, 9 * GB, ["Figma"]), 10: (2, 9, 0, 5 * GB, ["node", "mcp.js"])}
+        found = runaway.commands(every, lambda p: paths.get(p, ""), lambda p: 680)
+        self.assertEqual(found, {3: (2, {3, 4, 5, 7}, False)})                                       # not the user's Figma, not the MCP server
+        self.assertEqual(runaway.commands(every, lambda p: "", lambda p: 4 if p == 8 else 680)[3][1], {3, 4, 5, 8})
+
+    def test_two_sessions_with_the_same_browser(self):
+        path = lambda p: "/Users/x/pw/Playwright.app/x" if p in (4, 6) else "/Users/x/pw/GPU.xpc/x" if p == 7 else ""
+        every = {2: (0, 99, 0, 0, ["claude"]), 3: (2, 90, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 88, 0, 0, ["pw"]),
+                 5: (2, 20, 0, 0, ["/bin/zsh", "-c", "y"]), 6: (5, 18, 0, 0, ["pw"]), 7: (1, 17, 0, 9 * GB, ["gpu"])}
+        found = runaway.commands(every, path, lambda p: 0)
+        self.assertEqual((found[3][1], found[5][1]), ({3, 4}, {5, 6, 7}))
+
+    def test_never_itself_nor_through_a_nested_session(self):
+        me = os.getpid()
+        every = {2: (0, 9, 0, GB, ["claude"]), 3: (2, 9, 0, 0, ["/bin/zsh", "-c", "x"]), me: (3, 9, 0, 9 * GB, ["macq"]),
+                 20: (3, 9, 0, GB, ["claude", "-p"]), 21: (20, 9, 0, 0, ["/bin/zsh", "-c", "y"]), 22: (21, 9, 0, GB, ["z"])}
+        found = runaway.commands(every, lambda p: "", lambda p: 0)
+        self.assertEqual((found[3][1], found[21][:2]), ({3, me}, (20, {21, 22})))
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(runaway.check(Path(d, "s"), lambda: every, lambda: 2, 16, self.fail, wait=lambda s: None, kill=self.fail), [])
+
+    def test_verdict(self):
+        say = lambda *a: runaway.verdict(*a)
+        self.assertEqual([say(3, 0, 16, 1), say(8.4, 3, 16, 1), say(9.5, 8.4, 16, 1)], [None, "stop", "stop"])      # the night of the WebKit runs
+        self.assertEqual(say(8.4, 3, 16, 0), "watch")
+        self.assertIsNone(say(10, 10, 16, 1))              # large, but it stays so: a model that is loaded
+        self.assertIsNone(say(3, 1, 64, 2))
+        self.assertEqual(say(12.5, 11, 16, 0), "stop")
+
+    def test_only_what_a_session_started(self):
+        looks = itertools.chain([(3, 1), (6, 3), (9, 6)], itertools.repeat((9, 9)))
+        def look():
+            mine, _ = next(looks)
+            return {2: (0, 9, 0, 0, ["claude"]), 3: (2, 9, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 9, 0, mine * GB, ["eat"]), 9: (0, 9, 0, 14 * GB, ["Figma"])}
+        with tempfile.TemporaryDirectory() as d:
+            killed, told = [], []
+            for _ in range(2):
+                runaway.check(Path(d, "s"), look, lambda: 1, 16, lambda *a: told.append((a, len(killed))), wait=lambda s: time.sleep(0), kill=lambda p, s: killed.append(p))
+                if killed:
+                    break
+        self.assertEqual((set(killed), told), ({3, 4}, [((2, 9, "eat"), 0)]))
 
 unittest.main()

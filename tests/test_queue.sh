@@ -3,12 +3,12 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
-export MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
+export MACQ_SESSION=1 MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
@@ -179,27 +179,59 @@ room)
   export HEAVYQ_CPU=2 HEAVYQ_MEM=2
   first=$(sub -n first --cpu 2 --mem 1 -- "$(hold first)"); running first
   held() { until $MACQ queue | grep -q " $1 .*PENDING.*\(budget\|busy\|lock\)"; do sleep 0.3; done; $MACQ queue | grep " $1 " }
-  cpu=$(sub -n cpu --cpu 2 --mem 0.5 -- echo ran); ok "busy CPUs hold a job" "$(held cpu)" "PENDING*busy CPUs"
-  soon=$(HEAVYQ_STAGGER=9999 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n soon --cpu 2 --mem 0.5 -- echo ran); ok "nothing over the budget starts right behind another" "$(held soon)" "PENDING*busy CPUs"
+  cpu=$(sub -n cpu --cpu 2 --mem 0.5 -- echo cpu); ok "busy CPUs hold a job" "$(held cpu)" "PENDING*busy CPUs"
+  soon=$(HEAVYQ_STAGGER=9999 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n soon --cpu 2 --mem 0.5 -- echo soon); ok "nothing over the budget starts right behind another" "$(held soon)" "PENDING*busy CPUs"
   $MACQ cancel $cpu $soon >/dev/null
-  tight=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 sub -n tight --cpu 2 --mem 0.5 -- echo ran); ok "nor without the memory for it" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 held tight)" "PENDING*budget"
+  tight=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 sub -n tight --cpu 2 --mem 0.5 -- echo tight); ok "nor without the memory for it" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 held tight)" "PENDING*budget"
   $MACQ cancel $tight >/dev/null
-  none=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 sub -n none --mem 1.8 -- echo ran); ok "all the less over the memory budget" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 held none)" "PENDING*budget"
+  none=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 sub -n none --mem 1.8 -- echo none); ok "all the less over the memory budget" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 held none)" "PENDING*budget"
   $MACQ cancel $none >/dev/null; export HEAVYQ_STAGGER=0
-  ok "idle CPUs let it start" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n idle --cpu 2 --mem 0.5 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
-  ok "over the memory budget it starts if the memory is there" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n big --mem 2 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
-  ok "a small job does not mind busy CPUs" "$($MACQ wait $(HEAVYQ_ROOM=9 sub -n little --mem 0.2 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
-  ok "and none waits for CPUs for ever" "$($MACQ wait $(HEAVYQ_PATIENCE=3 HEAVYQ_ROOM=0.1 sub -n starve --cpu 2 --mem 0.4 -- echo ran); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
-  head=$(HEAVYQ_ROOM=9 sub -n head --cpu 2 --mem 0.4 -- echo ran); held head >/dev/null; cut=$(HEAVYQ_ROOM=9 sub -n cut --cpu 1 --mem 0.1 -- echo ran)
+  ok "idle CPUs let it start" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n idle --cpu 2 --mem 0.5 -- echo idle); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
+  ok "over the memory budget it starts if the memory is there" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n big --mem 2 -- echo big); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
+  ok "a small job does not mind busy CPUs" "$($MACQ wait $(HEAVYQ_ROOM=9 sub -n little --mem 0.2 -- echo little); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
+  ok "and none waits for CPUs for ever" "$($MACQ wait $(HEAVYQ_PATIENCE=3 HEAVYQ_ROOM=0.1 sub -n starve --cpu 2 --mem 0.4 -- echo starve); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
+  head=$(HEAVYQ_ROOM=9 sub -n head --cpu 2 --mem 0.4 -- echo head); held head >/dev/null; cut=$(HEAVYQ_ROOM=9 sub -n cut --cpu 1 --mem 0.1 -- echo cut)
   ok "a small job does not take the CPUs a job ahead waits for" "$(held cut)" "PENDING*kept for a job ahead"; $MACQ cancel $head >/dev/null
   ok "and goes once that job is gone" "$($MACQ wait $cut)" "COMPLETED"
-  crowd=$(HEAVYQ_PATIENCE=6 HEAVYQ_ROOM=9 sub -n crowd --cpu 2 --mem 0.4 -- echo ran); $MACQ wait $crowd >/dev/null; (HEAVYQ_ROOM=9 sub -n fresh --mem 0.1 -- sleep 20 >/dev/null); running fresh; lost=$(HEAVYQ_STAGGER=12 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n lost --cpu 2 --mem 0.4 -- echo ran); $MACQ wait $crowd $lost >/dev/null; go first; $MACQ wait $first >/dev/null
+  crowd=$(HEAVYQ_PATIENCE=6 HEAVYQ_ROOM=9 sub -n crowd --cpu 2 --mem 0.4 -- echo crowd); $MACQ wait $crowd >/dev/null; (HEAVYQ_ROOM=9 sub -n fresh --mem 0.1 -- sleep 20 >/dev/null); running fresh; lost=$(HEAVYQ_STAGGER=12 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n lost --cpu 2 --mem 0.4 -- echo lost); $MACQ wait $crowd $lost >/dev/null; go first; $MACQ wait $first >/dev/null
   ok "waiting for nothing is on record" "$(jq -c 'select(.wasted) | .wasted' $D/q/events-*.jsonl | head -1) $(jq -c 'select(.crowded) | .crowded' $D/q/events-*.jsonl | head -1)" ":*[1-9]*"
   ok "and in the stats" "$($MACQ stats)" "Wasted*of waiting while the Mac had room*more while the memory was there"
-  a=$(sub -n sim1 -p sim --cpu 2 --mem 1.5 -- "$(hold sim)"); running sim1; b=$(sub -n sim2 -p sim --mem 1.5 -- echo ran); held sim2 >/dev/null
-  ok "a job waiting for a lock does not block the next" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n small --mem 0.4 -- echo ran); $MACQ queue | grep sim2)" "COMPLETED*PENDING*lock sim"; go sim
+  quick=$($MACQ wait $(sub -n blink --mem 0.3 -- echo blink) >/dev/null; HEAVYQ_ROOM=9 $MACQ submit -n blink --cpu 2 --mem 0.3 -- echo blink >/dev/null; echo); busy1=$(sub -n busy1 --cpu 2 --mem 1 -- "$(hold busy1)"); running busy1
+  ahead=$(sub -n ahead --cpu 2 --mem 1.5 --priority 90 -- echo ahead); held ahead >/dev/null
+  ok "a job of seconds does not wait for the long ones" "$($MACQ wait $(HEAVYQ_ROOM=9 sub -n blink --cpu 2 --mem 0.3 -- echo blink); $MACQ queue | grep -e busy1 -e ahead)" "COMPLETED*RUNNING*PENDING"; go busy1; $MACQ wait $busy1 $ahead >/dev/null
+  a=$(sub -n sim1 -p sim --cpu 2 --mem 1.5 -- "$(hold sim)"); running sim1; b=$(sub -n sim2 -p sim --mem 1.5 -- echo sim2); held sim2 >/dev/null
+  ok "a job waiting for a lock does not block the next" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n small --mem 0.4 -- echo small); $MACQ queue | grep sim2)" "COMPLETED*PENDING*lock sim"; go sim
   $MACQ wait $a $b >/dev/null; eat="python3 -c 'import os,time; b=os.urandom(1<<20)*200; time.sleep(1)'"; $MACQ wait $(sub -n eat --mem 2 -- $eat) >/dev/null
   ok "the second time it gets what it used" "$($MACQ submit -n eat --mem 2 -- $eat)" "set aside*GB for it*stopped only beyond 2"; $MACQ wait $($MACQ queue -a --json | jq "[.jobs[].id] | max") >/dev/null ;;
+updates)
+  make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
+  make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq
+  ok "an old version hands over to the newest" "$($old board)" "says 0.10.0"
+  ok "the newest works by itself" "$($D/cache/0.10.0/bin/macq board)" "says 0.10.0"
+  make 0.11.0; print 'raise RuntimeError("broken release")' > $D/cache/0.11.0/lib/gates.py
+  ok "a broken one is not used" "$($old board)" "says 0.10.0"; ok "and health says so" "$($old health)" "a new version does not work here*broken release"
+  make 0.12.0; ok "the next good one is" "$($old board)" "says 0.12.0"
+  ok "jobs sent with an old version run with the new one" "$($old submit -n x --mem 0.1 -- echo hi >/dev/null; $old wait 0; $old log 0)" "COMPLETED*hi"
+  ok "a clone stays as it is" "$($MACQ board)" "Nothing is posted." ;;
+runaway)
+  export MACQ_RAM=1 HEAVYQ_PRESSURE=2
+  cat > $D/eat.py <<'P'
+import os, sys, time
+held = []
+for _ in range(int(sys.argv[1])): held.append(os.urandom(1 << 20) * 40); time.sleep(0.8)
+time.sleep(600)
+P
+  cat > $D/session.zsh <<P
+/bin/zsh -c "python3 $D/eat.py 40; echo ended" & one=\$!
+/bin/zsh -c "python3 $D/eat.py 3; true" & fine=\$!
+wait \$one; $MACQ board --json > $D/read; kill -0 \$fine && echo runs > $D/fine; pkill -f $D/eat.py; true
+P
+  (exec -a claude /bin/zsh -f $D/session.zsh) >/dev/null 2>&1 & export MACQ_SESSION=$!; until [[ -n $(pgrep -f "$D/eat.py 40") ]]; do sleep 0.2; done
+  for i in {1..12}; do rm -f $D/q/sampled; $MACQ _sample; [ -e $D/read ] && break; sleep 2; done; for i in {1..20}; do [ -e $D/fine ] && break; sleep 0.3; done; pkill -f $D/eat.py
+  ok "a command that grows without end is stopped, and its session told" "$(jq -r '.posts[].text' $D/read)" "stopped at 0.*eat.py"
+  ok "its other command goes on" "$(cat $D/fine)" "runs"
+  ok "the other sessions do not get to read that" "$($MACQ board; $MACQ queue --json | jq -c .board)" "Nothing is posted*\[\]"
+  ok "it is on record" "$(jq -c 'select(.e=="runaway") | .what' $D/q/events-*.jsonl)" "eat.py" ;;
 times)
   export HEAVYQ_CPU=1
   first=$(sub -n nap --mem 0.1 -- sleep 6); short=$(sub -n short --mem 0.1 -- sleep 3); bad=$(sub -n bad --mem 0.1 -- 'sleep 1; exit 1')

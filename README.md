@@ -139,6 +139,8 @@ both.
   the memory it took before, with some to spare. It is still stopped only at the limit it asked for.
 - **A queued job is not a slower job.** It runs like any other command. Only jobs with a priority under
   30 and those for the night take what CPU time is left over.
+- **Seconds go first.** A job that is known to be over in 30 seconds starts as soon as its memory is
+  there, one at a time.
 - **Small jobs do not cut in.** If the job in front only waits for CPUs, those behind it leave the next
   free ones to it.
 - **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.
@@ -274,6 +276,24 @@ So when memory piles up behind a sleeping display, the queue wakes it. If that f
 display stays on for ten minutes; if not, it goes back to sleep and is left alone for an hour. Set
 `MACQ_WAKE=off` to turn this off. With the lid closed there is no display to wake.
 
+## Runaway commands
+
+A command that Claude runs directly, outside the queue, can still fill the memory by itself. Once a
+minute the queue looks at how fast the commands of your sessions grow, and every five seconds when
+one grows by gigabytes. It counts helpers that macOS starts for them, such as the graphics process of
+a test browser.
+
+It stops a command only if that takes more than half of the Mac's memory, is still growing, and the
+Mac is already short. The session is told what happened. Programs you started yourself are never
+touched. `MACQ_STOP=off` turns this off.
+
+## Updates
+
+An open session goes on with the version it started with, but passes its calls to the newest one you
+have installed, so new rules reach all sessions at once. A new version has to pass a check on your Mac
+first; if it fails, the sessions stay on the one before, and `macq health` says so. Only changes to the
+pane need `/reload-plugins`.
+
 ## If something goes wrong
 
 The mod sees every prompt and every shell command in every session, so it is built to get out of
@@ -307,6 +327,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `bin/heavy` decides when a job may start. It keeps a ledger in `~/.cache/heavyq`.
 - `bin/macq` joins the two and watches each job's memory.
 - `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
+- `lib/runaway.py` stops commands that grow without end.
 - `lib/programs.py` learns what programs take, `lib/display.py` wakes the display, and `lib/service.py`
   runs pueue.
 - `lib/forecast.py` estimates times. It takes the middle of the last five runs that worked, for the

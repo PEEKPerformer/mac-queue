@@ -41,6 +41,7 @@ COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 m
 SETTLE_S = 45            # a job this young has not taken its memory yet
 SPARE_GB = 1.5           # the same beyond the budget, where only room_gb counts
 PATIENCE_S = float(os.environ.get("HEAVYQ_PATIENCE", 300))       # no job waits longer than this for CPUs alone: work outside the queue does not wait either
+QUICK_S = 30             # a job known to be over in this time costs the others next to nothing
 STAGGER_S = float(os.environ.get("HEAVYQ_STAGGER", 15))          # over the budget one job starts at a time, so that the next look sees the last one
 CPUS = os.cpu_count() or 4
 MIN_DISK_GB = 10
@@ -184,6 +185,15 @@ def kept_for(running, ahead):
     return cpu, mem
 
 
+def slips_in(me, running, ahead):
+    """Whether a job that is over in seconds may start past the budget and past those in front. One at a time, and only
+    while nobody in front has waited long, so that a stream of them cannot keep a large job out."""
+    return (0 < me.get("takes", 0) <= QUICK_S and not any(0 < j.get("takes", 0) <= QUICK_S for j in running)
+            and all(time.time() - j["since"] < 2 * PATIENCE_S for j in ahead)
+            and pressure() < 4 and compressed() < COMPRESSED_MAX
+            and me["mem"] + sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S) <= room_gb() - SPARE_GB / 2)
+
+
 def blocked_by(me, jobs):
     """Why this job cannot start yet, or None if it can."""
     held_back = {f.name[5:] for f in ROOT.glob("hold-*")}
@@ -194,6 +204,8 @@ def blocked_by(me, jobs):
     clash = {lock for j in running + ahead for lock in j["locks"]} & set(me["locks"])
     if clash:
         return f"lock {'+'.join(sorted(clash))}"
+    if slips_in(me, running, ahead):
+        return None
     ahead_cpu, ahead_mem = kept_for(running, ahead)
     cpu = CAP_CPU - ahead_cpu - sum(j["cpu"] for j in running)
     mem = CAP_MEM - ahead_mem - sum(j["mem"] for j in running)
@@ -250,7 +262,7 @@ def run(a):
 
     cpu, mem, locks = PROFILES[a.profile]
     sent = a.sent or time.time_ns()
-    me = dict(id=f"{os.getpid()}", sent=sent, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()),
+    me = dict(id=f"{os.getpid()}", sent=sent, takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()),
               state="wait", profile=a.profile, locks=locks, since=time.time(), cwd=os.getcwd(),
               cpu=min(a.cpu or cpu, CAP_CPU), mem=min(a.mem or mem, CAP_MEM), cmd=" ".join(cmd)[:300])
 
@@ -352,6 +364,7 @@ r.add_argument("-p", "--profile", choices=PROFILES, default="light")
 r.add_argument("--cpu", type=int)
 r.add_argument("--mem", type=float, help="GB")
 r.add_argument("--priority", type=int, default=50, help="higher starts first; 50 is normal")
+r.add_argument("--takes", type=float, default=0, help="seconds it is known to take, if that is known")
 r.add_argument("--sent", type=int, help=argparse.SUPPRESS)      # when the job was handed to macq, in ns
 r.add_argument("--timeout", type=int, default=1800, help="seconds of running")
 r.add_argument("--max-wait", type=int, default=3600, help="seconds of queueing")

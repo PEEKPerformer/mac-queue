@@ -44,6 +44,39 @@ from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+VERSION = re.compile(r"\d+(\.\d+)+")
+
+
+def hand_over():
+    """An open session goes on with the version it started with. This passes its calls to the newest one installed, once that
+    one has shown that it works here: an update reaches every session at once, and so would a broken one."""
+    if os.environ.pop("MACQ_HANDED", None) or not VERSION.fullmatch(HERE.parent.name):
+        return
+    number = lambda folder: tuple(map(int, folder.name.split(".")))
+    env = {**os.environ, "MACQ_HANDED": "1"}
+    try:
+        test = os.environ.get("MACQ_ROOT") or os.environ.get("HEAVYQ_DIR")
+        note = (Path(test) if test else Path.home() / "Library/Application Support/mac-queue") / "versions.json"
+        try:
+            seen = json.loads(note.read_text())
+        except (OSError, ValueError):
+            seen = {}
+        later = [f for f in HERE.parent.parent.iterdir() if VERSION.fullmatch(f.name) and number(f) > number(HERE.parent) and (f / "bin/macq").exists()]
+        for folder in sorted(later, key=number, reverse=True):
+            known = seen.get(folder.name, {})
+            if not known.get("works") and time.time() - known.get("at", 0) > 3600:
+                r = subprocess.run([str(folder / "bin/macq"), "_check"], env=env, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+                known = seen[folder.name] = {"works": r.returncode == 0 and "works" in r.stdout, "at": time.time(), "said": (r.stderr or r.stdout)[-300:]}
+                note.parent.mkdir(parents=True, exist_ok=True)
+                note.write_text(json.dumps(seen))
+            if known.get("works"):
+                os.execve(str(folder / "bin/macq"), [str(folder / "bin/macq"), *sys.argv[1:]], env)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass                                # then this version does it
+
+
+if __name__ == "__main__":
+    hand_over()
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parent / "lib"))
 if "MACQ_ROOT" in os.environ:       # inside a job on another machine, HEAVYQ_DIR is that machine's ledger
@@ -54,6 +87,7 @@ import events  # noqa: E402
 import forecast  # noqa: E402
 import gates  # noqa: E402
 import machines  # noqa: E402
+import runaway  # noqa: E402
 import service  # noqa: E402
 
 GROUP = "macq"
@@ -429,7 +463,7 @@ def show(a):
                          for m, v in cluster_views() if v],
             "night": last_night(rows), "notes": len(open_notes()),
             "board": [{"n": p["n"], "until": clock(p["until"]), "text": p["text"], "from": "you" if p["by"]["user"] else p["by"]["from"]}
-                      for p in board_now()], "pressure": word, "freeGb": round(h.free_gb(), 1),
+                      for p in board_now() if not p.get("to")], "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
             "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
             "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]})
@@ -739,7 +773,7 @@ def post(a):
         sys.exit("macq: a post is one short text, at most 300 characters")
     if not 60 <= a.time <= LONGEST_POST:
         sys.exit("macq: --for takes 1m to 3d. What stays true for longer belongs in the project's CLAUDE.md; ask the user.")
-    same = next((p for p in board_now() if p["text"] == text), None)
+    same = next((p for p in board_now() if p["text"] == text and not p.get("to")), None)
     if same:
         sys.exit(f"macq: post {same['n']} says that already, until {clock(same['until'])}")
     n = max((line.get("n", 0) for line in read_back("board.jsonl")), default=0) + 1
@@ -764,7 +798,8 @@ def board_now(removed=False):
 
 def for_here(posts):
     here = forecast.project(Path.cwd())[0] if any(p["project"] for p in posts) else None
-    return [p for p in posts if p["project"] in (None, here)]
+    me = os.getppid()                       # a session's mod calls macq itself, so this is the session
+    return [p for p in posts if p["project"] in (None, here) and p.get("to") in (None, me)]
 
 
 def shown_post(p):
@@ -836,9 +871,26 @@ def read_whole(name):
         return {}
 
 
+def _check(_):
+    """Whether this version works here: loads everything and reads what the versions before it have written."""
+    states()
+    board_now(), open_notes(), history(), read_whole("programs.json"), events.read("events", 1), problems()
+    print("works")
+
+
 def _event(_):
     d = json.load(sys.stdin)
     events.log(d.pop("e"), **d)
+
+
+def ran_away(session, gb, what):
+    """Tells the session whose command was stopped, by a post only it gets to read."""
+    text = (f"A command of this session was stopped at {gb:.1f} GB: its memory kept growing and the Mac was running out. The largest part was: {what}. "
+            "Find out why it grows before you run it again, or run less of it at once.")
+    n = max((line.get("n", 0) for line in read_back("board.jsonl")), default=0) + 1
+    write_down("board.jsonl", {"n": n, "at": time.time(), "until": time.time() + 3 * 3600, "text": text, "project": None, "to": session,
+                               "by": {"user": False, "session": None, "from": "mac-queue itself"}})
+    events.log("runaway", gb=round(gb, 1), what=what)
 
 
 def _sample(_):
@@ -847,7 +899,7 @@ def _sample(_):
     def running():
         with h.locked():
             return [{"name": Path(j["cwd"]).name, "mem": j["mem"], "queued": bool(key_of(j["cmd"]))} for j in h.load() if j["state"] == "run"]
-    if events.take_sample(running) == "new day":
+    if events.take_sample(running, lambda: gates.danger(h), ran_away) == "new day":
         tidy()
 
 
@@ -877,6 +929,9 @@ def problems():
         found.append("pueue hangs: macq setup")
     if not found and not machines.TEST and not service.is_loaded():
         found.append("pueue runs as a background service, so jobs get the CPUs last, up to six times slower on a busy Mac: macq setup")
+    bad = [f"{name}: {v.get('said', '')[-120:]}" for name, v in read_whole("versions.json").items() if not v.get("works")]
+    if bad:
+        found.append(f"a new version does not work here, so sessions stay on theirs. {bad[-1]}")
     lock = heavy().ROOT / "lock"
     if lock.exists():
         with open(lock) as f:
@@ -999,6 +1054,7 @@ def resume(_):
 def _run(a):
     """What pueue starts: wait for room in the shared budget, then run the command under _guard."""
     known = about(heavy(), a.key)           # read now: it may have been moved while it waited in pueue
+    takes = forecast.usual(history(), known.get("like", []), known.get("on") or "mac")
     if known.get("tonight"):
         os.environ["MACQ_TONIGHT"] = "1"
         subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())])        # on power, do not doze off before the night
@@ -1015,7 +1071,7 @@ def _run(a):
         a.time = MAX_WAIT if on.slurm else a.time
     os.environ.pop("HEAVYQ_JOB", None)      # set if this was submitted from inside another job
     os.execv(HERE / "heavy", ["heavy", "run", "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
-                              "--priority", str(known.get("priority", 50)), "--sent", str(known.get("sent", 0)), "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--", *inner])
+                              "--priority", str(known.get("priority", 50)), "--sent", str(known.get("sent", 0)), "--takes", str(max(0.1, takes[1]) if takes else 0), "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--", *inner])
 
 
 libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
@@ -1036,7 +1092,7 @@ def simulators():
 
 
 def family(me):
-    """Everything in this process group, and every descendant that left it."""
+    """Everything in this process group, every descendant that left it, and large helpers that launchd started for them."""
     out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
     rows = [tuple(map(int, line.split())) for line in out.splitlines()]
     kids = {}
@@ -1047,6 +1103,11 @@ def family(me):
         for pid in kids.get(todo.pop(), []):
             found.add(pid)
             todo.append(pid)
+    for pid, ppid, _ in rows:
+        if ppid == 1 and pid not in found and footprint(pid) > 0.3 * 2**30:
+            home = runaway.home_of(runaway.exe(pid))
+            if runaway.responsible(pid) in found or home and any(runaway.home_of(runaway.exe(p)) == home for p in found):
+                found.add(pid)
     return found - {me}
 
 
@@ -1299,7 +1360,7 @@ def main():
     sub.add_parser("resume").set_defaults(fn=resume)
     for name in ("off", "on"):
         sub.add_parser(name).set_defaults(fn=switch)
-    for name, fn in (("health", health), ("learned", learned), ("_event", _event), ("_sample", _sample)):
+    for name, fn in (("health", health), ("learned", learned), ("_check", _check), ("_event", _event), ("_sample", _sample)):
         sub.add_parser(name).set_defaults(fn=fn)
     s = sub.add_parser("setup")
     s.add_argument("--force", action="store_true")
