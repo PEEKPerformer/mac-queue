@@ -14,6 +14,7 @@
     macq night [--seen]       how last night's --tonight jobs went
     macq resume               start the queue again after a restart paused it
     macq stats [--days 7]     what the queue did, what it cost, and how the Mac fared
+    macq learned              what the programs your sessions run take on this Mac, and which are held for it
     macq health               whether all of it works; exits with 1 if not
     macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
@@ -391,6 +392,22 @@ def history():
 
 
 def queue(a):
+    """Asking pueue takes seconds on a busy Mac, so while one session asks, the others get the answer before."""
+    if not a.json:
+        return show(a)
+    machines.ROOT.mkdir(parents=True, exist_ok=True)
+    with open(machines.ROOT / "looking", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            last = machines.ROOT / "snapshot.json"
+            if last.exists() and time.time() - last.stat().st_mtime < 60:
+                return print(last.read_text())
+        show(a)
+
+
+def show(a):
+    began = time.time()
     h, ledger, paused, rows = states()
     run = [j for j in ledger if j["state"] == "run"]
     word = {1: "normal", 2: "high", 4: "critical"}.get(h.pressure(), "?")
@@ -401,15 +418,16 @@ def queue(a):
         snapshot = h.ROOT / "snapshot.json"
         keys = ("id", "name", "state", "detail", "when", "on", "tonight", "priority", "why", "sender", "moved")
         text = json.dumps({
-            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()),
+            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()), "took": None,
             "clusters": [{"name": m.name, "error": v["error"], "at": clock(v["at"]), "jobs": [{**g, "id": str(g["id"])} for g in v["groups"]]}
-                         for m, v in cluster_views(wait=False)],
+                         for m, v in cluster_views() if v],
             "night": last_night(rows), "notes": len(open_notes()),
             "board": [{"n": p["n"], "until": clock(p["until"]), "text": p["text"], "from": "you" if p["by"]["user"] else p["by"]["from"]}
                       for p in board_now()], "pressure": word, "freeGb": round(h.free_gb(), 1),
             "cpu": {"used": sum(j["cpu"] for j in run), "of": h.CAP_CPU},
             "memory": {"used": round(sum(j["mem"] for j in run), 1), "of": h.CAP_MEM},
             "jobs": [{**{k: r[k] for k in keys}, "time": span(r["sec"])} for r in shown]})
+        text = text.replace('"took": null', f'"took": {time.time() - began:.1f}', 1)
         tmp = snapshot.with_suffix(f".{os.getpid()}")
         tmp.write_text(text)
         tmp.replace(snapshot)               # the other sessions read this instead of asking again
@@ -432,9 +450,12 @@ def queue(a):
         if r in live and r["moved"]:
             m = r["moved"]
             print(f"{'':54}moved from {m['was']} by {'the user' if m['by']['user'] else m['by']['from']}{': ' + m['why'] if m['why'] else ''}")
-    for m, view in cluster_views(wait=True):
+    for m, view in cluster_views():
+        if view is None:
+            print(f"{m.name}: asking; look again in a moment")
+            continue
         jobs = [g for g in view["groups"] if g["state"] in ("RUNNING", "COMPLETING")] + [g for g in view["groups"] if g["state"] not in ("RUNNING", "COMPLETING")]
-        print(f"{m.name}: " + (f"no answer ({view['error']})" if view["error"] else "nothing of yours besides macq's jobs" if not jobs else ""))
+        print(f"{m.name}, {clock(view['at'])}: " + (f"no answer ({view['error']})" if view["error"] else "nothing of yours besides macq's jobs" if not jobs else ""))
         for g in jobs[:12]:
             count = f" x{g['n']}" if g["n"] > 1 else ""
             print(f"      {m.name}:{g['id']} {g['name']}{count}  {g['state'].lower()}{', ' + g['reason'] if g['reason'] else ''}"
@@ -443,8 +464,8 @@ def queue(a):
             print(f"      and {len(jobs) - 12} more")
 
 
-def cluster_views(wait):
-    """What the user has on each cluster besides macq's own jobs. Without `wait` it shows what is known and asks in the background."""
+def cluster_views():
+    """What the user has on each cluster besides macq's own jobs, as far as known. Asks again in the background."""
     for m in machines.every().values():
         if not m.slurm:
             continue
@@ -453,16 +474,13 @@ def cluster_views(wait):
             kept = json.loads(path.read_text())
         except (OSError, ValueError):
             kept = None
-        if wait:
-            view = m.all_mine()
-            at = json.loads(path.read_text())["at"]
-        else:
-            if kept is None or time.time() - kept["at"] > 60:
-                subprocess.Popen([str(HERE / "macq"), "_look", m.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-            if kept is None:
-                continue
-            view, at = kept["value"], kept["at"]
+        if kept is None or time.time() - kept["at"] > 60:
+            subprocess.Popen([str(HERE / "macq"), "_look", m.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        if kept is None:
+            yield m, None
+            continue
+        view, at = kept["value"], kept["at"]
         yield m, {"error": view["error"], "at": at, "groups": [g for g in machines.summary(view) if not g["name"].startswith("macq-")]}
 
 
@@ -777,6 +795,24 @@ def switch(a):
     events.log("switch", to=a.command, by="user" if caller()["user"] else caller()["session"])
 
 
+def learned(_):
+    known = read_whole("programs.json")
+    if not known:
+        return print("nothing learned yet; it looks once a minute while a Claude session is open")
+    words = {"huge": "always queued", "heavy": "queued while memory is short", "light": "never held", "server": "runs on and on, never held"}
+    print(f"{'PROGRAM':34}  {'LOOKS':>5}  {'GB':>5}  {'CPU':>4}")
+    for name, one in sorted(known.items(), key=lambda kv: -kv[1]["gb"])[:40]:
+        print(f"{name[:34]:34}  {len(one['seen']):>5}  {one['gb']:>5.1f}  {one['cpu']:>4.1f}  {words.get(one.get('is'), '')}")
+
+
+def read_whole(name):
+    try:
+        found = json.loads(saved(name).read_text())
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _event(_):
     d = json.load(sys.stdin)
     events.log(d.pop("e"), **d)
@@ -892,6 +928,7 @@ def stats(a):
             for reason, secs in (e.get("wasted") or {}).items():
                 lost[reason] = lost.get(reason, 0) + secs
         print(f"Wasted    {span(sum(lost.values()))} of waiting while the Mac had room" + (f": {', '.join(f'{span(v)} {k}' for k, v in sorted(lost.items(), key=lambda kv: -kv[1])[:3])}" if lost else ""))
+        print(f"          {span(sum(e.get('crowded') or 0 for e in start))} more while the memory was there and only the CPUs were busy")
         books = {e["key"]: e.get("book", e["mem"]) for e in sent}
         used = [(e["asked"], books.get(e["key"], e["asked"]), e["peak"]) for e in ended if e.get("peak") and e["code"] == 0]
         if used:
@@ -909,7 +946,7 @@ def stats(a):
         tight = [s for s in looks if s["pressure"] >= 2]
         low = min(looks, key=lambda s: s["free"])
         print(f"\nThe Mac   watched for {span(len(looks) * 60)}; under memory pressure for {span(len(tight) * 60)}; "
-              f"least free memory {low['free']} GB ({datetime.fromtimestamp(low['t']):%a %H:%M}), least disk {min(s['disk'] for s in looks)} GB, up to {max(s['claude'] for s in looks)} Claude processes")
+              f"least free memory {low['free']} GB ({datetime.fromtimestamp(low['t']):%a %H:%M}), least disk {min(s['disk'] for s in looks)} GB, up to {max(s['claude'] or 0 for s in looks)} Claude processes")
         most = {}
         for s in tight or looks:
             for name, size in s["top"].items():
@@ -990,11 +1027,11 @@ def started(h, key, on):
         ledger = Path(os.environ["HEAVYQ_JOB"] + ".json")
         folder = h.ROOT / "machines" / on / "jobs" if on != "mac" else h.ROOT / "jobs"
         mine = json.loads((folder / ledger).read_text())
-        waits, wasted = mine.get("waits"), mine.get("wasted")
+        waits, wasted, crowded = mine.get("waits"), mine.get("wasted"), mine.get("crowded")
     except (OSError, ValueError, KeyError):
-        waits = wasted = None
+        waits = wasted = crowded = None
     sent = about(h, key).get("sent")
-    events.log("started", key=key, on=on, waited=round(time.time() - sent / 1e9) if sent else None, waits=waits or None, wasted=wasted or None)
+    events.log("started", key=key, on=on, waited=round(time.time() - sent / 1e9) if sent else None, waits=waits or None, wasted=wasted or None, crowded=crowded or None)
 
 
 def _guard(a):
@@ -1207,7 +1244,7 @@ def main():
     sub.add_parser("resume").set_defaults(fn=resume)
     for name in ("off", "on"):
         sub.add_parser(name).set_defaults(fn=switch)
-    for name, fn in (("health", health), ("_event", _event), ("_sample", _sample)):
+    for name, fn in (("health", health), ("learned", learned), ("_event", _event), ("_sample", _sample)):
         sub.add_parser(name).set_defaults(fn=fn)
     s = sub.add_parser("stats")
     s.add_argument("--days", type=int, default=7)

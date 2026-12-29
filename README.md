@@ -29,8 +29,10 @@ tools with `/permissions`.
 
 - **Blocks heavy commands.** When Claude starts `xcodebuild`, Whisper, Blender, a Remotion
   render, or a Swift, Cargo or Docker build directly, the mod refuses. It tells Claude what is
-  already running on the Mac and how to queue the command. It blocks `ffmpeg` and `pytest` only while the Mac is short on memory. The lists are in
-  the [`hooks/heavy.ts` file](hooks/heavy.ts).
+  already running on the Mac and how to queue the command. It holds test runners, type checks and
+  video encoding only while the Mac is short on memory.
+- **Learns what is heavy on your Mac.** The list it starts with fits nobody exactly. See
+  [What it learns](#what-it-learns).
 - **Lets the sessions sort out who goes first.** Each one sets its own priority and says why. See
   [Priority](#priority).
 - **Starts a job when it fits.** It is strict about memory, because running out is what brings a Mac
@@ -126,10 +128,27 @@ both.
 - **Memory is strict.** Jobs share a budget. Beyond it another one starts only if its memory is
   really free, counting only pages that are unused or can be read from disk again.
 - **CPU is not.** If the CPUs are not all busy, another job starts although the budget is used up,
-  one at a time, so that each look sees what the last one did.
+  one at a time, so that each look sees what the last one did. After five minutes a job no longer
+  waits for CPUs at all, since work outside the queue does not wait either.
 - **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
   the memory it took before, with some to spare. It is still stopped only at the limit it asked for.
 - **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.
+
+## What it learns
+
+Nothing here needs tuning by hand. The queue watches and adjusts:
+
+- **Programs.** Once a minute it looks at what the commands of your sessions take. A program that
+  turns out to be heavy is held for the queue although nobody listed it, such as your own render
+  script. A listed one that turns out to be small is no longer held. What counts as heavy depends on
+  the memory of your Mac. `macq learned` shows the table.
+- **Commands.** If the same command in the same folder was over in seconds the last times, it is let
+  through. Servers and watchers, which never end, are never held.
+- **Memory and time.** From its second run on, a job is booked by what it used before, and the queue
+  knows how long it takes.
+
+A few programs, such as `xcodebuild`, always go through the queue, whatever it has seen. They are in
+the [`hooks/heavy.ts` file](hooks/heavy.ts).
 
 ## Configuration
 
@@ -143,8 +162,7 @@ change it, set these variables in your shell profile:
 
 To run one blocked command anyway, put `MACQ_SKIP=1` in front of it.
 
-To see whether the list of blocked commands suits you, run `macq blocks`. A program that is often
-skipped and finishes in a few seconds does not belong on the list. The log holds the time, the
+`macq blocks` lists what was blocked and what was skipped. The log holds the time, the
 folder's name and the heavy part of each command. It stays on your Mac, in
 `~/Library/Application Support/mac-queue/blocks.jsonl`, and you can delete it at any time.
 
@@ -270,6 +288,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `bin/heavy` decides when a job may start. It keeps a ledger in `~/.cache/heavyq`.
 - `bin/macq` joins the two and watches each job's memory.
 - `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
+- `lib/programs.py` learns what programs take.
 - `lib/forecast.py` estimates times. It takes the middle of the last five runs that worked, for the
   same command in the same project, and counts all git worktrees of a project as one.
 - `hooks/register.tsx` is the mod: the block, the line above the prompt and the pane.
@@ -295,6 +314,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 claude plugin validate .
 claude plugin test .
 python3 tests/test_forecast.py
+python3 tests/test_programs.py
 tests/test_queue.sh
 ```
 

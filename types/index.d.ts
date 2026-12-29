@@ -34,6 +34,8 @@ export type Move = {
 
 export type Queue = {
   isPaused: boolean
+  /** Seconds it took to ask */
+  took: number
   /** Open notes from sessions about the queue itself, read with `macq notes` */
   notes: number
   /** Whether the Mac stays awake: "stays on, also with the lid closed (Amphetamine)" */

@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import gates
+import programs
 from machines import ROOT, TEST
 
 FOLDER = Path(TEST) if TEST else Path.home() / "Library/Application Support/mac-queue"
@@ -63,25 +64,38 @@ def _sysctl(*names):
 
 
 def users():
-    """GB by program, the largest first, and how many Claude processes there are."""
+    """GB by program, the largest first, how many Claude processes there are, and all processes for lib/programs.py."""
     libproc, buf = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.create_string_buffer(1024)
-    out = subprocess.run(["/bin/ps", "-axo", "pid=,rss=,comm="], capture_output=True, text=True, timeout=10).stdout
-    use, claude = {}, 0
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,rss=,comm="], capture_output=True, text=True, timeout=20).stdout
+    lines = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,etime=,%cpu=,command="], capture_output=True, text=True, timeout=20).stdout
+    use, claude, sizes = {}, 0, {}
     for line in out.splitlines():
         pid, rss, comm = line.split(None, 2)
         name = os.path.basename(comm.strip())[:40]
         claude += name == "claude"
         mine = libproc.proc_pid_rusage(int(pid), 0, buf) == 0          # others' processes only tell their resident size
-        use[name] = use.get(name, 0) + (int.from_bytes(buf.raw[72:80], "little") if mine else int(rss) * 1024)
+        sizes[pid] = int.from_bytes(buf.raw[72:80], "little") if mine else int(rss) * 1024
+        use[name] = use.get(name, 0) + sizes[pid]
     top = sorted(use.items(), key=lambda kv: -kv[1])[:8]
-    return {name: round(size / 2**30, 2) for name, size in top if size > 2**27}, claude
+    every = {}
+    for line in lines.splitlines():
+        pid, ppid, age, cpu, *argv = line.split()
+        days, _, clock = age.rpartition("-")
+        seconds = sum(int(x) * 60**i for i, x in enumerate(reversed(clock.split(":")))) + int(days or 0) * 86400
+        every[int(pid)] = (int(ppid), seconds, float(cpu.replace(",", ".")), sizes.get(pid, 0), argv)
+    return {name: round(size / 2**30, 2) for name, size in top if size > 2**27}, claude, every
 
 
 def sample(running):
     level, free, used, limit, size, swap, load, boot = _sysctl(
         "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level", "vm.compressor.pages_compressed",
         "vm.compressor.pages_compressed_limit", "hw.memsize", "vm.swapusage", "vm.loadavg", "kern.boottime")
-    top, claude = users()
+    try:
+        top, claude, every = users()
+        programs.learn(FOLDER / "programs.json", programs.look(every), time.time(), int(size) / 2**30, os.cpu_count() or 4,
+                       is_crowded=os.getloadavg()[0] > (os.cpu_count() or 4))
+    except subprocess.TimeoutExpired:           # so busy that ps does not answer: then the rest matters all the more
+        top, claude = {}, None
     disk, battery = os.statvfs(Path.home()), re.search(r"(\d+)%; (\w+)", subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout)
     swapped = re.search(r"used = ([\d.]+)M", swap)
     return {

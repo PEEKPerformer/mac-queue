@@ -3,7 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Job, Post, Queue } from '../types'
 import { findHeavy, isSkipped } from './heavy'
-import type { Heavy } from './heavy'
+import type { Heavy, Learned } from './heavy'
 
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
@@ -109,14 +109,18 @@ async function report($: EngineInterface, isLast: boolean) {
   await record($, { e: 'cost', session: await $.session.id(), ...spent })
 }
 
-/** The queue as one of the sessions read it in the last seconds, so that ten sessions cost no more than one. */
-async function shared($: EngineInterface): Promise<string | null> {
+/**
+ * The queue as one of the sessions last read it, so that ten sessions cost no more than one. Good for some seconds, and
+ * for longer when the Mac is so busy that asking takes long.
+ */
+async function shared($: EngineInterface, forMs = EVERY_MS - 2_000): Promise<Queue | null> {
   const path = `${await ledger($)}/snapshot.json`
   try {
-    const file = await $.fs.stat(path)
-    if ((await $.clock.now()) - file.mtimeMs > EVERY_MS - 2_000) return null
+    const age = (await $.clock.now()) - (await $.fs.stat(path)).mtimeMs
+    if (age > 60_000) return null
+    const last: Queue = JSON.parse(await $.fs.read(path))
 
-    return await $.fs.read(path)
+    return age <= Math.max(forMs, last.took * 4_000) ? last : null
   } catch {
     return null
   }
@@ -126,13 +130,12 @@ async function refresh($: EngineInterface, isShared = false) {
   if (isReading) return
   isReading = true
   try {
-    let text = isShared ? await shared($) : null
-    if (text === null) {
+    let now = isShared ? await shared($) : null
+    if (now === null) {
       const ran = await macq($, 'queue', '--json')
       if (ran.exitCode !== 0) return
-      text = ran.stdout
+      now = JSON.parse(ran.stdout) as Queue
     }
-    const now: Queue = JSON.parse(text)
     const before = await read($, queue)
     await update($, queue, () => now)
     if (before !== null) await tell($, before, now)
@@ -239,8 +242,10 @@ async function tick($: EngineInterface) {
   if (known?.jobs.some(isLive) || files.some(file => file.name.endsWith('.json'))) await refresh($, true)
 }
 
-/** The queue as it is now, or null when it would not take a job: no pueue, or no daemon. */
+/** The queue as it is now, or was within the minute; null when it would not take a job: no pueue, or no daemon. */
 async function look($: EngineInterface): Promise<Queue | null> {
+  const last = await shared($, 60_000)
+  if (last !== null) return last
   try {
     const ran = await macqSoon($, 'queue', '--json')
 
@@ -270,7 +275,7 @@ function others(now: Queue) {
 }
 
 /** Keeps what was refused or skipped, for `macq blocks`. Never holds a command up over it. */
-async function note($: EngineInterface, event: 'blocked' | 'skipped' | 'queue down', heavy: Heavy, seconds?: number) {
+async function note($: EngineInterface, event: 'blocked' | 'skipped' | 'let through' | 'queue down', heavy: Heavy, seconds?: number) {
   await $.process
     .run([`${$.plugin.root}/bin/macq`, '_note'], {
       stdin: JSON.stringify({ event, program: heavy.program, part: heavy.part, seconds }),
@@ -288,28 +293,62 @@ async function isShortOnMemory($: EngineInterface) {
   return pressure >= 2 || (limit > 0 && used / limit > 0.6)
 }
 
-type Verdict = { heavy: Heavy | null; isUp: boolean; deny?: string }
-const PASS: Verdict = { heavy: null, isUp: true }
+type Verdict = { heavy: Heavy | null; pass: 'skipped' | 'let through' | 'queue down'; deny?: string }
+const PASS: Verdict = { heavy: null, pass: 'skipped' }
+
+let learned: Learned = {}
+let learnedAt = -Infinity
+
+/** What this Mac has taught about its programs. Read again after a minute, which is how often it learns. */
+async function whatIsLearned($: EngineInterface): Promise<Learned> {
+  const now = await $.clock.now()
+  if (now - learnedAt > 60_000) {
+    learnedAt = now
+    learned = await $.fs.read(`${await home($)}/programs.json`).then(text => JSON.parse(text) as Learned, () => ({}))
+  }
+
+  return learned
+}
+
+/** Whether this very command was over in seconds the last times it ran in this folder. */
+async function isKnownQuick($: EngineInterface, heavy: Heavy): Promise<boolean> {
+  const text = await $.fs.read(`${await home($)}/blocks.jsonl`).catch(() => '')
+  const folder = (await $.session.cwd()).split('/').pop()
+  const times: number[] = []
+  for (const line of text.split('\n').reverse()) {
+    if (!line.includes('"seconds"')) continue
+    try {
+      const one = JSON.parse(line)
+      if (one.part === heavy.part && one.folder === folder) times.push(one.seconds)
+    } catch {
+      // cut off when the Mac went down
+    }
+    if (times.length === 3) break
+  }
+
+  return times.length > 1 && times.every(seconds => seconds < 20)
+}
 
 /** What a command has to wait for: the board, and whether it is heavy. */
 async function check($: EngineInterface, command: string, isMain: boolean): Promise<Verdict> {
   if (isMain) await readBoard($, false)
-  const heavy = await findHeavy(command, () => isShortOnMemory($))
-  if (heavy === null || isSkipped(command)) return { heavy, isUp: true }
+  const heavy = await findHeavy(command, () => isShortOnMemory($), await whatIsLearned($))
+  if (heavy === null || isSkipped(command)) return { heavy, pass: 'skipped' }
+  if (!heavy.isSure && (await isKnownQuick($, heavy))) return { heavy, pass: 'let through' }
   const now = await look($)
   if (now === null) {
     if (!hasWarned) {
       hasWarned = true
-      $.ui.toast('mac-queue is off: pueue is not running. To start it: brew services start pueue', { timeoutMs: 15_000 })
+      $.ui.toast('mac-queue does not answer, so commands run without it. To see why: macq health', { timeoutMs: 15_000 })
     }
 
-    return { heavy, isUp: false }
+    return { heavy, pass: 'queue down' }
   }
   await note($, 'blocked', heavy)
 
   return {
     heavy,
-    isUp: true,
+    pass: 'skipped',
     deny:
       `Other Claude sessions may be working on this Mac, and they cannot see what you start. ${heavy.why}. ` +
       `${others(now)} Do run it, through the shared queue, which starts it as soon as it fits, beside other jobs where it can: ` +
@@ -376,7 +415,7 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     if (await isAside($)) return next(e)
-    const { heavy, isUp, deny } = await guarded($, 'call', () => check($, e.command, e.agentId === undefined), PASS)
+    const { heavy, pass, deny } = await guarded($, 'call', () => check($, e.command, e.agentId === undefined), PASS)
     if (deny !== undefined) return { deny }
 
     const began = await $.clock.now()
@@ -384,7 +423,7 @@ export const register: Register = on => {
     if (heavy !== null) {
       // One sent to the background answers at once, so its time says nothing.
       const seconds = e.run_in_background ? undefined : Math.round(((await $.clock.now()) - began) / 1000)
-      await note($, isUp ? 'skipped' : 'queue down', heavy, seconds)
+      await note($, pass, heavy, seconds)
     }
     if (/\bmacq (submit|move|cancel)\b/.test(e.command)) void refresh($).catch(() => {})
 

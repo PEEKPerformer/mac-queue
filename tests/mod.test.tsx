@@ -21,9 +21,32 @@ const FREE = [
 describe('which commands are queued', () => {
   for (const command of QUEUED) test(`queued: ${command}`, async () => expect(await findHeavy(command, roomy)).not.toBe(null))
   for (const command of FREE) test(`free: ${command}`, async () => expect(await findHeavy(command, roomy)).toBe(null))
-  test('ffmpeg waits while memory is short, ls does not', async () => {
-    expect(await findHeavy('ffmpeg -i a b', tight)).not.toBe(null)
-    expect(await findHeavy('ls', tight)).toBe(null)
+  const WAIT = [
+    'ffmpeg -i a.mov -c:v libx264 b.mp4', 'npx jest', 'cd app && node --max-old-space-size=4096 node_modules/.bin/tsc --noEmit', 'npm test', 'npm run test:unit -- --ci',
+    'yarn jest', 'pnpm exec playwright test', 'timeout 60 npx vitest run', 'pytest tests/test_a.py', 'npx jest src/a src/b',
+  ]
+  const SMALL = [
+    'ls', 'ffmpeg -i a.mp4 -frames:v 1 out.png', 'ffmpeg -i a.mp4 -vn a.wav', 'ffmpeg -i a.mp3 b.m4a', 'ffmpeg -i a.mp4 -c copy b.mp4', 'pytest -k one', 'pytest tests/a.py::test_b',
+    'npx jest src/a.test.ts', 'npx jest -t name', 'npx playwright test a.spec.ts:12', 'npm run lint', 'npm install', 'magick a.png b.jpg', 'node server.js',
+  ]
+  for (const command of WAIT) test(`waits while memory is short: ${command}`, async () => {
+    expect(await findHeavy(command, tight)).not.toBe(null)
+    expect(await findHeavy(command, roomy)).toBe(null)
+  })
+  for (const command of SMALL) test(`never waits: ${command}`, async () => expect(await findHeavy(command, tight)).toBe(null))
+
+  const is = (kind: string) => ({ gb: 3, cpu: 2, is: kind }) as any
+  test('what this Mac has taught counts more than the list', async () => {
+    expect((await findHeavy('python3 -u tools/render.py --all', tight, { 'render.py': is('heavy') }))!.why).toContain('render.py takes about 3 GB and 2 CPUs on this Mac')
+    expect(await findHeavy('python3 render.py', roomy, { 'render.py': is('heavy') })).toBe(null)
+    expect(await findHeavy('./render.sh', roomy, { 'render.sh': is('huge') })).not.toBe(null)
+    expect(await findHeavy('npm run build', tight, { 'npm run build': is('heavy') })).not.toBe(null)
+    expect(await findHeavy('openscad a.scad', tight, { openscad: is('light') })).toBe(null)
+    expect(await findHeavy('next dev', tight, { 'next dev': is('server') })).toBe(null)
+    expect(await findHeavy('make all', tight, { 'make all': is('heavy') })).not.toBe(null)
+    expect(await findHeavy('make clean', tight, { 'make all': is('heavy') })).toBe(null)
+    expect(await findHeavy('swift build', roomy, { 'swift build': is('light') })).not.toBe(null)
+    expect(await findHeavy('python3 -c "x"', tight, { python3: is('heavy') })).toBe(null)
   })
 })
 
@@ -34,7 +57,7 @@ let night: { passed: number; failed: string[] } = { passed: 0, failed: [] }
 const snapshot = (jobs: unknown[], isPaused = false) => ({
   mac: 'stays on, also with the lid closed (Amphetamine)', machines: ['pc'], night,
   clusters: [{ name: 'hpc', at: '12:00', error: null, jobs: [{ id: '7', name: 'sweep', state: 'RUNNING', reason: '', left: '9:00', n: 2 }] }],
-  isPaused, notes: 2, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
+  took: 0.2, isPaused, notes: 2, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
 
 /** The engine beneath the mod: a queue answering `jobs()`, and a record of what macq was asked. */
@@ -46,16 +69,24 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.toast', (_: unknown, e: any) => { toasts.push(e.text); return { value: undefined } })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/Users/x/app' }))
   on('session.id', () => ({ value: 'me' }))
   const told: string[] = []
   on('session.append', (_: unknown, e: any, next: any) => { told.push(e.message.content[0].text); return next(e) })
   const board = { mac: 'sleeps when the lid is closed', macState: 'sleeps', mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
-  const files = { isOff: false }
+  const files: { isOff: boolean; seenAt?: number; [name: string]: unknown } = { isOff: false }
   const events: any[] = []
   on('fs.exists', () => ({ value: files.isOff }))
-  on('fs.read', () => ({ value: '{"version":"9"}' }))
+  on('fs.read', (_: unknown, e: any) => {
+    if (e.path.endsWith('plugin.json')) return { value: '{"version":"9"}' }
+    const text = (files as any)[e.path.split('/').pop()]
+    if (text === undefined) throw new Error('no file')
+    return { value: text }
+  })
   on('session.end', (_: unknown, e: any) => ({ reason: e.reason }))
-  on('fs.stat', () => { if (board.mtimeMs === 0) throw new Error('no file'); return { value: { kind: 'file', size: 1, mtimeMs: board.mtimeMs, isLink: false } } })
+  on('fs.stat', (_: unknown, e: any) => {
+    if (e.path.endsWith('snapshot.json') && files.seenAt !== undefined) return { value: { kind: 'file', size: 1, mtimeMs: files.seenAt, isLink: false } }
+    if (!e.path.endsWith('board.jsonl') || board.mtimeMs === 0) throw new Error('no file'); return { value: { kind: 'file', size: 1, mtimeMs: board.mtimeMs, isLink: false } } })
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
   on('ui.log', () => ({ value: undefined }))
   on('fs.list', () => ({ value: [] }))
@@ -139,7 +170,7 @@ test('with the queue down nothing is refused, and it says so once', async ($, on
   }
   expect(ran).toBe(2)
   expect(toasts.length).toBe(1)
-  expect(toasts[0]).toContain('brew services start pueue')
+  expect(toasts[0]).toContain('macq health')
   expect(notes.map(one => one.event)).toEqual(['queue down', 'queue down'])
 })
 
@@ -296,6 +327,33 @@ test('three failures and it stands aside for ten minutes, for prompts and comman
   await clock.advance(601_000)
   expect((await $.tool.call({ tool: 'Bash', command: 'xcodebuild build' } as any)).deny).toContain('macq submit')
   expect(asked.length).toBeGreaterThan(0)
+})
+
+test('a command that was quick here the last times is let through, and still timed', async ($, on) => {
+  const { files, notes } = engine(on, () => [])
+  on('tool.call', () => ({ result: {}, text: '' }))
+  const ran = (seconds: number, folder = 'app') => JSON.stringify({ event: 'skipped', part: 'xcodegen dump', folder, seconds })
+  files['programs.json'] = JSON.stringify({ 'xcodegen dump': { gb: 9, cpu: 1, is: 'huge' } })
+  const call = async () => (await $.tool.call({ tool: 'Bash', command: 'xcodegen dump' } as any)).deny
+  files['blocks.jsonl'] = [ran(3), 'torn', ran(4, 'other')].join('\n')
+  expect(await call()).toContain('macq submit')
+  files['blocks.jsonl'] = [ran(90), ran(3), ran(4), ran(2)].join('\n')
+  expect(await call()).toBe(undefined)
+  expect(notes.at(-1).event).toBe('let through')
+  files['blocks.jsonl'] = [ran(3), ran(4), ran(90)].join('\n')
+  expect(await call()).toContain('macq submit')
+})
+
+test('on a busy Mac the last look at the queue will do, but not an old one', async ($, on) => {
+  const { files, asked, clock } = engine(on, () => [], { isUp: false })
+  on('tool.call', () => ({ result: {}, text: '' }))
+  files['snapshot.json'] = JSON.stringify(snapshot([job(3, 'render', 'RUNNING', '3 cpu')]))
+  files.seenAt = clock.now()
+  const call = async () => (await $.tool.call({ tool: 'Bash', command: 'xcodebuild build' } as any)).deny
+  expect(await call()).toContain('Running now: 3 render')
+  expect(asked).toEqual([])
+  await clock.advance(61_000)
+  expect(await call()).toBe(undefined)
 })
 
 test('switched off, it does nothing at all', async ($, on) => {

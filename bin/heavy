@@ -40,7 +40,8 @@ RESERVE_GB = 2.5         # left for everything outside the queue
 COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 macOS panics
 SETTLE_S = 45            # a job this young has not taken its memory yet
 SPARE_GB = 1.5           # the same beyond the budget, where only room_gb counts
-STAGGER_S = 15           # over the budget one job starts at a time, so that the next look sees the last one
+PATIENCE_S = float(os.environ.get("HEAVYQ_PATIENCE", 300))       # no job waits longer than this for CPUs alone: work outside the queue does not wait either
+STAGGER_S = float(os.environ.get("HEAVYQ_STAGGER", 15))          # over the budget one job starts at a time, so that the next look sees the last one
 CPUS = os.cpu_count() or 4
 MIN_DISK_GB = 10
 STEP = 10**15            # one point of priority, in ns: more than any job may wait
@@ -165,10 +166,10 @@ def busy():
     return float(os.environ.get("HEAVYQ_LOAD") or os.getloadavg()[0])
 
 
-def has_room(me, running, ahead_gb=0):
-    """Whether the Mac could take this job now, whatever the budget says."""
+def has_memory(me, running, ahead_gb=0):
+    """Whether the memory for this job is really there, whatever the budget says."""
     young = sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S)
-    return (pressure() < 2 and compressed() < COMPRESSED_MAX / 2 and (busy() < CPUS or me["cpu"] <= 1)
+    return (pressure() < 2 and compressed() < COMPRESSED_MAX / 2
             and me["mem"] + ahead_gb + young <= room_gb() - SPARE_GB)
 
 
@@ -200,10 +201,11 @@ def blocked_by(me, jobs):
     if over_mem or over_cpu:
         # Beyond the budget everything has to be really there: idle CPUs, and memory for this job and those in front.
         just_started = any(time.time() - j["since"] < STAGGER_S for j in running)
-        full = busy() >= CPUS and me["cpu"] > 1           # one CPU at low priority, such as a download, bothers nobody
+        patient = time.time() - me["since"] > PATIENCE_S
+        full = busy() >= CPUS and me["cpu"] > 1 and not patient    # one CPU at low priority, such as a download, bothers nobody
         if not over_mem and (just_started or full or sum(j["cpu"] for j in running) >= 2 * CPUS):
             return f"busy CPUs (load {busy():.0f})"
-        if just_started or not has_room(me, running, ahead_mem):
+        if just_started or full or (over_mem or not patient) and not has_memory(me, running, ahead_mem):
             return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB; really there: {room_gb():.1f} GB)"
     if pressure() >= 2:
         return "memory pressure"
@@ -257,7 +259,7 @@ def run(a):
 
     with locked():
         save(me)
-    start, said, child, waits, wasted = time.time(), None, None, {}, {}
+    start, said, child, waits, wasted, crowded = time.time(), None, None, {}, {}, 0
     while child is None:
         waited = time.time() - start
         held = gate(me) if gate else None         # outside the lock: it may have to ask another machine
@@ -268,7 +270,7 @@ def run(a):
                 me.update(state="held" if held else "wait", held=held or "wait")
                 save(me)
             why = held or blocked_by(me, jobs)
-            idle = why and not held and has_room(me, [j for j in jobs if j["state"] == "run"])
+            idle = why and not held and has_memory(me, [j for j in jobs if j["state"] == "run"])
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
                 try:
@@ -276,7 +278,7 @@ def run(a):
                 except OSError as e:
                     drop(me)
                     sys.exit(f"heavy: {e}")
-                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, wasted={w: round(s) for w, s in wasted.items() if s >= 1}, state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
+                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, wasted={w: round(s) for w, s in wasted.items() if s >= 1}, crowded=round(crowded), state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
                 save(me)
                 break
         if why.split(" (")[0] != said:
@@ -284,7 +286,9 @@ def run(a):
             print(f"heavy: waiting on {why}", file=sys.stderr, flush=True)
         spent = time.time() - start - waited + 1                                  # this look and the second of sleep
         waits[said] = waits.get(said, 0) + spent
-        if idle:                                                                  # it waited although the Mac had room
+        if idle and busy() >= CPUS:                                               # the memory was there, the CPUs had work
+            crowded += spent
+        elif idle:                                                                # it waited although the Mac had room
             wasted[said] = wasted.get(said, 0) + spent
         if waited > a.max_wait:
             with locked():
