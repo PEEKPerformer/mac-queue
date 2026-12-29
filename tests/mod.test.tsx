@@ -1,6 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
 import { findHeavy } from '../hooks/heavy'
+import { register } from '../hooks/register'
 
 const roomy = async () => false
 const tight = async () => true
@@ -66,7 +67,8 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   const asked: string[] = []
   const toasts: string[] = []
   on('command.register', () => ({ value: { command: 'macq' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const opened: any[] = []
+  on('ui.open', (_: unknown, e: any) => { opened.push(e); return { value: { isPlaced: true } } })
   on('ui.toast', (_: unknown, e: any) => { toasts.push(e.text); return { value: undefined } })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/Users/x/app' }))
@@ -100,7 +102,7 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
     return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
-  return { asked, toasts, notes, told, board, files, events, clock: mock.clock(on) }
+  return { asked, opened, toasts, notes, told, board, files, events, clock: mock.clock(on) }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -132,6 +134,34 @@ test('cancel asks first, then cancels that job', async ($, on) => {
   await ui.press({ key: 'log-3' })
   expect(await ui.find({ type: 'Text', text: /frame 12 of 90/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('/macq takes the keyboard, so that Escape leaves the pane and not the turn', async ($, on) => {
+  const { clock, opened } = engine(on, () => [])
+  await $.session.start(START)
+  await clock.advance(0)
+  await ($ as any).command.run({ command: 'macq', args: '' })
+  expect(opened[0]).toEqual(expect.objectContaining({ id: 'mac-queue', focus: true, closeOnEscape: true }))
+})
+
+// The test engine presses no keys at the prompt, so the hook is called as the engine would.
+test('Escape at the prompt closes the open pane first and stops Claude after that', async () => {
+  const hooks: Record<string, any> = {}
+  register(((event: string, ...rest: any[]) => { hooks[event] = rest.at(-1); return { catch() {} } }) as any, {} as any)
+  let isOpen = true
+  const $ = { ui: { panes: async () => (isOpen ? [{ id: 'mac-queue', isShown: true, isPlaced: true }] : []), close: async () => { isOpen = false } } }
+  const goesOn = async (action = 'chat:cancel') => {
+    let isPassed = false
+    await hooks['ui.key']($, { key: 'escape', action }, () => { isPassed = true; return {} })
+    return isPassed
+  }
+  const state = (status: string) => hooks['session.state']($, { status }, () => ({ status }))
+  expect([await goesOn(), isOpen]).toEqual([true, true]) // idle: the engine's own
+  state('busy')
+  expect([await goesOn('autocomplete:dismiss'), isOpen]).toEqual([true, true])
+  expect([await goesOn(), isOpen]).toEqual([false, false])
+  expect(await goesOn()).toBe(true)
+  state('idle')
 })
 
 test('a heavy command is refused, noted and never runs', async ($, on) => {

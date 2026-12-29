@@ -53,7 +53,8 @@ tools with `/permissions`.
 - **Gives the sessions a board.** They can tell each other what they run into, and every post
   expires. See [The board](#the-board).
 - **Shows you the queue.** A line above the prompt appears while jobs are live. `/macq` opens a
-  pane where you can read a log, cancel a job or put it first.
+  pane where you can read a log, cancel a job or put it first. Escape closes the pane and lets Claude go
+  on; the next Escape stops Claude, as always.
 - **Steps aside when the queue is down.** If pueue is missing or stopped, commands run as they
   would without the mod, and it tells you once how to start pueue.
 

@@ -17,6 +17,8 @@ const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
 const pane = (now: Queue | null) => ({
   id: PANE,
   title: 'Mac queue',
+  // With the keyboard, so that Escape leaves the pane; without it, Escape goes to the prompt and stops Claude.
+  focus: true as const,
   closeOnEscape: true as const,
   rows: Math.min(28, 6 + (now?.clusters ?? []).reduce((sum, one) => sum + 2 + Math.min(9, one.jobs.length), 0) + Math.min(1, now?.notes ?? 0) + (now?.board.length ? now.board.length + 1 : 0) + 3 * (now?.jobs.filter(isLive).length ?? 0) + (now?.jobs.filter(job => !isLive(job)).length ?? 0)),
 })
@@ -34,6 +36,8 @@ let readAt = 0
 let drawnAt = 0
 /** When this session last asked whether the Mac stays on. */
 let askedAt = 0
+/** Whether Claude is in a turn, which Escape at the prompt would stop. */
+let isWorking = false
 /** Whether this session has said that the queue is down, so it says it once. */
 let hasWarned = false
 
@@ -394,6 +398,22 @@ export const register: Register = on => {
 
     return { text: (await macq($, 'queue')).stdout.trim() }
   })
+
+  on('session.state', ($, e, next) => {
+    isWorking = e.status !== 'idle'
+
+    return next(e)
+  })
+
+  // Once the user has typed, the prompt has the keys again while the pane is still up. Escape then leaves the
+  // pane first and Claude goes on; the next one stops Claude. Idle, the engine closes the pane by itself.
+  on('ui.key', { component: 'Prompt', key: 'escape' }, async ($, e, next) => {
+    if (!isWorking || e.action !== 'chat:cancel') return next(e)
+    if (!(await $.ui.panes()).some(one => one.id === PANE && one.isShown && one.isPlaced)) return next(e)
+    await $.ui.close({ id: PANE })
+
+    return {}
+  }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
     if (!(await isAside($))) await guarded($, 'prompt', () => readBoard($, true), undefined)
