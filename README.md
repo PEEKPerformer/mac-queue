@@ -144,7 +144,10 @@ both.
   there, one at a time.
 - **Small jobs go on when memory is short.** macOS can report memory pressure for hours without a single
   job running, only from the apps that are open. Then a job of up to a sixteenth of the Mac's memory may
-  start, alone and only if that memory is there. The others wait until the pressure is gone.
+  start, alone and only if that memory is there.
+- **Large ones wait five minutes.** Then the first in line starts all the same if nothing else runs,
+  and macOS makes room by compressing what the open apps do not use. It waits on if they could not
+  make enough room, and it is stopped if the Mac gets into danger.
 - **Small jobs do not cut in.** If the job in front only waits for CPUs, those behind it leave the next
   free ones to it.
 - **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.

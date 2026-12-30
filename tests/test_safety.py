@@ -34,6 +34,11 @@ class TooMuch(unittest.TestCase):
     def test_only_the_worst_goes(self):
         self.assertIsNone(gates.too_much(3, 2, 16, 2, is_worst=False))
 
+    def test_one_that_leans_goes_first(self):
+        self.assertTrue(gates.too_much(3, 4, 16, 2, leans=True))
+        self.assertIsNone(gates.too_much(3, 4, 16, 1, leans=True))
+        self.assertIsNone(gates.too_much(0.5, 1, 16, 2, leans=True))         # a small one is not what fills the Mac
+
 class Call(unittest.TestCase):
     def who(self, *paths):
         text = "".join(f'   pid 6(coreaudiod): [0x1] 00:00:10 PreventUserIdleSystemSleep named: "x"  \n\tCreated for PID: {n}. \n\tResources: audio-in audio-out BuiltInSpeakerDevice \n'

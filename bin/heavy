@@ -194,13 +194,22 @@ def slips_in(me, running, ahead):
             and me["mem"] + sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S) <= room_gb() - SPARE_GB / 2)
 
 
+def may_lean(job, waited=None):
+    """Whether a job may start under memory pressure and have the open apps make room: macOS compresses what they do not use.
+    With nothing in the queue running, the pressure comes from those apps and can last all day. Over 28 jobs of 2.5 GB and more,
+    free memory fell by about half of what the job took. _guard stops the job if the Mac gets into danger all the same."""
+    waited = time.time() - job["since"] if waited is None else waited
+    return (bool(job.get("leans")) and waited > PATIENCE_S and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX / 2
+            and job["mem"] / 2 <= free_gb() - sysctl("hw.memsize") / 2**30 / 10)
+
+
 def squeezes_in(me, running, ahead):
     """Whether a small job may start although memory is short. macOS can report that for hours without a single job running,
     and waiting changes nothing about it. Alone, in memory that is really there, and in turn: a smaller one in front goes first."""
     small = sysctl("hw.memsize") / 2**30 / 16
     return (not running and me["mem"] <= small and me["mem"] <= room_gb() - SPARE_GB / 2
             and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX / 2
-            and not any("sent" in j and not j["locks"] and j["mem"] <= me["mem"] for j in ahead))
+            and not any("sent" in j and not j["locks"] and j["mem"] <= me["mem"] or may_lean(j) for j in ahead))
 
 
 def blocked_by(me, jobs):
@@ -214,6 +223,8 @@ def blocked_by(me, jobs):
     if clash:
         return f"lock {'+'.join(sorted(clash))}"
     if slips_in(me, running, ahead) or squeezes_in(me, running, ahead):
+        return None
+    if not running and may_lean(me) and not any(may_lean(j) for j in ahead):
         return None
     ahead_cpu, ahead_mem = kept_for(running, ahead)
     cpu = CAP_CPU - ahead_cpu - sum(j["cpu"] for j in running)
@@ -233,7 +244,9 @@ def blocked_by(me, jobs):
         if just_started or full or (over_mem or not patient) and not has_memory(me, running, ahead_mem):
             return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB; really there: {room_gb():.1f} GB)"
     if pressure() >= 2:
-        return "memory pressure"
+        left = PATIENCE_S - (time.time() - me["since"])
+        soon = left > 0 and not running and not ahead and may_lean(me, waited=PATIENCE_S + 1)
+        return "memory pressure" + (f" (starts all the same in {left // 60 + 1:.0f} min if nothing else runs)" if soon else "")
     if me["locks"] and compressed() > COMPRESSED_MAX:
         return f"compressed memory ({compressed():.0%} of what makes macOS crash; a restart empties it)"
     claimed = sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S)
@@ -271,7 +284,7 @@ def run(a):
 
     cpu, mem, locks = PROFILES[a.profile]
     sent = a.sent or time.time_ns()
-    me = dict(id=f"{os.getpid()}", sent=sent, takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()),
+    me = dict(id=f"{os.getpid()}", sent=sent, leans=bool(a.sent), takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()),
               state="wait", profile=a.profile, locks=locks, since=time.time(), cwd=os.getcwd(),
               cpu=min(a.cpu or cpu, CAP_CPU), mem=min(a.mem or mem, CAP_MEM), cmd=" ".join(cmd)[:300])
 
@@ -298,6 +311,8 @@ def run(a):
             idle = why and not held and has_memory(me, [j for j in jobs if j["state"] == "run"])
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
+                if pressure() >= 2:
+                    env["HEAVYQ_TIGHT"] = "1"           # _guard watches over a job that starts when memory is short already
                 try:
                     child = subprocess.Popen(["nice", "-n", "0" if me["priority"] >= 50 else "10", *cmd], start_new_session=True, env=env)
                 except OSError as e:

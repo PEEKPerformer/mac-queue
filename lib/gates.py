@@ -92,12 +92,13 @@ def danger(h):
     return 1 if h.pressure() >= 2 or h.free_gb() < h.RESERVE_GB else 0
 
 
-def too_much(used, asked, ram, level, is_worst=True):
+def too_much(used, asked, ram, level, is_worst=True, leans=False):
     """Why a job that took more memory than it asked for has to stop, or None. All in GB.
 
     Asking for too little is a wrong guess and no crime: the work done so far is worth more than the guess.
+    One that leans started although memory was short, so it goes when that goes wrong, also within what it asked for.
     """
-    if used <= asked:
+    if used <= asked and not (leans and level == 2 and used > ram / 16):
         return None
     if used > ram / 2:
         return "more than half the memory of this Mac"

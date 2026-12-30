@@ -213,7 +213,15 @@ pressure)
   ok "one at a time" "$(short two)" "PENDING*memory pressure"; go one; ok "then the next" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
   full=$(HEAVYQ_ROOM=0.5 sub -n full --mem 0.2 -- echo full); ok "not without the memory for it" "$(HEAVYQ_ROOM=0.5 short full)" "PENDING*memory pressure"
   worst=$(HEAVYQ_PRESSURE=4 sub -n worst --mem 0.1 -- echo worst); ok "nor when the Mac is about to run out" "$(HEAVYQ_PRESSURE=4 short worst)" "PENDING*memory pressure"
-  $MACQ cancel $large $full $worst >/dev/null ;;
+  ok "it says when it starts all the same" "$(HEAVYQ_ROOM=99 $MACQ queue | grep ' large ')" "memory pressure*starts all the same in 5 min if nothing else runs"
+  $MACQ cancel $large $full $worst >/dev/null; ram=$(( $(sysctl -n hw.memsize) / 2.0**30 )) big=$(( $(sysctl -n hw.memsize) / 2.0**34 + 0.2 )); export HEAVYQ_PATIENCE=2 HEAVYQ_ROOM=0.1
+  ok "after a while a large one starts all the same" "$($MACQ wait $(sub -n leans --mem $big -- 'echo ran${HEAVYQ_TIGHT}'))" "COMPLETED*ran"
+  ok "and that is on record" "$(jq -c 'select(.e=="started") | .tight' $D/q/events-*.jsonl | tail -1)" "true"
+  one=$(sub -n alone --mem 0.2 -- "$(hold alone)"); running alone; two=$(sub -n second --mem $big -- echo second); sleep 3; ok "but only alone" "$(short second)" "PENDING*memory pressure"
+  go alone; ok "then it is its turn" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
+  export HEAVYQ_FREE=$(( ram / 10 + 0.3 )); three=$(sub -n toomuch --mem $big -- echo toomuch); sleep 3; ok "not if the apps cannot make that much room" "$(short toomuch)" "PENDING*memory pressure"
+  export HEAVYQ_FREE=16; HEAVYQ_ROOM=9; four=$(sub -n next --mem 0.2 -- echo next); ok "a small one does not take the turn of a large one" "$(short next)" "PENDING*memory pressure"; $MACQ cancel $three $four >/dev/null
+  ok "it is stopped if the Mac gets into danger" "$(HEAVYQ_TIGHT=1 HEAVYQ_COMPRESSED=0.9 MACQ_RAM=2 $MACQ _guard --key none --mem 2 -- ${EAT/SECS/99}; echo code=$?)" "of the 2 GB it asked for, and the Mac is about to run out*the open apps left too little*code=137" ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
   make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq
