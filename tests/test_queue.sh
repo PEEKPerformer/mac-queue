@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room pressure updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -203,6 +203,15 @@ room)
   ok "a job waiting for a lock does not block the next" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n small --mem 0.4 -- echo small); $MACQ queue | grep sim2)" "COMPLETED*PENDING*lock sim"; go sim
   $MACQ wait $a $b >/dev/null; eat="python3 -c 'import os,time; b=os.urandom(1<<20)*200; time.sleep(1)'"; $MACQ wait $(sub -n eat --mem 2 -- $eat) >/dev/null
   ok "the second time it gets what it used" "$($MACQ submit -n eat --mem 2 -- $eat)" "set aside*GB for it*stopped only beyond 2"; $MACQ wait $($MACQ queue -a --json | jq "[.jobs[].id] | max") >/dev/null ;;
+pressure)
+  export HEAVYQ_PRESSURE=2 HEAVYQ_ROOM=2; short() { until $MACQ queue | grep -q " $1 .*PENDING.*memory pressure"; do sleep 0.3; done; $MACQ queue | grep " $1 " }
+  large=$(HEAVYQ_ROOM=99 sub -n large --mem $(( $(sysctl -n hw.memsize) / 2.0**34 + 0.2 )) -- echo large); ok "a large job waits while memory is short" "$(short large)" "PENDING*memory pressure"
+  ok "a small one goes, also past it" "$($MACQ wait $(sub -n small --mem 0.2 -- echo small); $MACQ queue | grep ' large ')" "COMPLETED*PENDING*memory pressure"
+  one=$(sub -n one --mem 0.2 -- "$(hold one)"); running one; two=$(sub -n two --mem 0.2 -- echo two)
+  ok "one at a time" "$(short two)" "PENDING*memory pressure"; go one; ok "then the next" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
+  full=$(HEAVYQ_ROOM=0.5 sub -n full --mem 0.2 -- echo full); ok "not without the memory for it" "$(HEAVYQ_ROOM=0.5 short full)" "PENDING*memory pressure"
+  worst=$(HEAVYQ_PRESSURE=4 sub -n worst --mem 0.1 -- echo worst); ok "nor when the Mac is about to run out" "$(HEAVYQ_PRESSURE=4 short worst)" "PENDING*memory pressure"
+  $MACQ cancel $large $full $worst >/dev/null ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
   make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq

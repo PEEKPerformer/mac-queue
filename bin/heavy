@@ -194,6 +194,15 @@ def slips_in(me, running, ahead):
             and me["mem"] + sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S) <= room_gb() - SPARE_GB / 2)
 
 
+def squeezes_in(me, running, ahead):
+    """Whether a small job may start although memory is short. macOS can report that for hours without a single job running,
+    and waiting changes nothing about it. Alone, in memory that is really there, and in turn: a smaller one in front goes first."""
+    small = sysctl("hw.memsize") / 2**30 / 16
+    return (not running and me["mem"] <= small and me["mem"] <= room_gb() - SPARE_GB / 2
+            and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX / 2
+            and not any("sent" in j and not j["locks"] and j["mem"] <= me["mem"] for j in ahead))
+
+
 def blocked_by(me, jobs):
     """Why this job cannot start yet, or None if it can."""
     held_back = {f.name[5:] for f in ROOT.glob("hold-*")}
@@ -204,7 +213,7 @@ def blocked_by(me, jobs):
     clash = {lock for j in running + ahead for lock in j["locks"]} & set(me["locks"])
     if clash:
         return f"lock {'+'.join(sorted(clash))}"
-    if slips_in(me, running, ahead):
+    if slips_in(me, running, ahead) or squeezes_in(me, running, ahead):
         return None
     ahead_cpu, ahead_mem = kept_for(running, ahead)
     cpu = CAP_CPU - ahead_cpu - sum(j["cpu"] for j in running)
