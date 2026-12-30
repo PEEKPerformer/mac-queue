@@ -53,11 +53,13 @@ limits)
   slow=$(sub -n slow --mem 0.5 --time 2s -- sleep 30)
   hog=$(sub -n hog --mem 0.1 -- "python3 -c 'import os; b=os.urandom(1<<20)*300; print(1, file=open(\"$D/ate\", \"w\")); os.system(\"$(hold hog)\")'")
   tight=$(HEAVYQ_COMPRESSED=0.9 sub -n tight --mem 0.2 -- ${EAT/SECS/99})
+  giant=$(HEAVYQ_MEM=0.35 HEAVYQ_COMPRESSED=0.9 sub -n giant --mem 0.2 -- ${EAT/SECS/99})
   ok "time limit" "$($MACQ wait $slow; echo code=$?)" "TIMEOUT*code=124"
   until $MACQ queue | grep -q 'hog .*1 cpu, 0.[3-9] GB'; do sleep 0.3; done
   ok "a job over its memory goes on and counts with what it takes" "$($MACQ queue | grep hog)" "RUNNING"; go hog
   ok "and what it did is not lost" "$($MACQ wait $hog; echo code=$?)" "COMPLETED*of 0.1 GB*code=0"
-  ok "it is stopped when the Mac is about to run out" "$($MACQ wait $tight; echo code=$?)" "KILLED*about to run out of memory*ask for --mem 1*code=137" ;;
+  ok "it is stopped when the Mac is about to run out" "$($MACQ wait $tight; echo code=$?)" "KILLED*about to run out of memory*ask for --mem 1*code=137"
+  ok "one too large for this Mac is to be split, not sent with more" "$($MACQ wait $giant)" "KILLED*gets 0.35 GB at most*Split the work*try --mem 0.35" ;;
 priority)
   export HEAVYQ_CPU=1
   agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }

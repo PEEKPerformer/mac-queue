@@ -43,7 +43,7 @@ The queue is there so that sessions get more done at once, not less. An idle Mac
 | test: xcodebuild test | 4 | 5 | Xcode and simulator |
 | ml: Whisper, Cellpose, local models | 4 | 6 | ML |
 
-For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs. One that takes more goes on, and the queue makes room for it; it is stopped only when the Mac is about to run out of memory or the job runs away (state KILLED, exit 137, and its log says what to ask for). `--time` defaults to 12h (state TIMEOUT, exit 124).
+For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs. One that takes more goes on, and the queue makes room for it; it is stopped only when the Mac is about to run out of memory or the job runs away (state KILLED, exit 137, and its log says what to do next). `--time` defaults to 12h (state TIMEOUT, exit 124).
 
 ## Other machines
 
@@ -127,6 +127,7 @@ mac-queue stops a command outside the queue only when it takes over half the Mac
 - Cancel only jobs you submitted, unless the user asks. Other sessions share the queue.
 - A command that is blocked but really is quick can be rerun with `MACQ_SKIP=1` in front.
 - Never print `pueue status --json`: it includes every job's environment, API keys too.
-- A job larger than the whole budget is refused. Offer another machine if there is one, else tell the user; do not shrink its `--mem` to get it in.
+- A job that was stopped for its memory needs a smaller peak, not only a larger `--mem`: a single job never gets more than half the Mac's memory. Split it into parts that each finish and save their result, work on fewer items at once, or read large files in pieces.
+- A job larger than the whole budget is refused. Split it the same way if you can. Offer another machine if there is one, else tell the user; do not shrink its `--mem` to get it in.
 - The user can type `/macq` to see the queue in a pane, with logs and cancel buttons.
 - If macq says the queue is paused, the Mac restarted with jobs in it. Show the user `macq queue` and ask before `macq resume`.
