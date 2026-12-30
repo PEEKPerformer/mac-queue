@@ -137,7 +137,7 @@ gates)
   export MACQ_ASSERTIONS=$(print $call); c=$(sub -n incall --mem 0.1 -- true); f=$(sub -n urgent --mem 0.1 -- true)
   export MACQ_ASSERTIONS="" MACQ_IDLE=0; low=$(sub -n low --mem 0.1 --priority 20 -- true); n=$(sub -n nightly --mem 0.1 --tonight -- true); plain=$(sub -n plain --mem 0.1 -- true)
   ok "a held job keeps no room from others" "$($MACQ wait $plain)" "COMPLETED"
-  ok "nothing starts during a call" "$($MACQ queue | grep incall)" "PENDING*until your call ends"
+  ok "nothing starts during a call" "$($MACQ queue | grep incall)" "PENDING*until your call ends*launchd has the microphone"
   ok "low priority waits until you step away" "$($MACQ queue | grep ' low ')" "PENDING*until you step away"
   ok "the night shift waits for the night" "$($MACQ queue | grep nightly)" "PENDING*for tonight, after 23:00"
   $MACQ move $f --first >/dev/null; ok "what the user puts first goes even so" "$($MACQ wait $f)" "COMPLETED"

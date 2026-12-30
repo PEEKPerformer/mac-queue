@@ -1,6 +1,6 @@
 {
   "name": "mac-queue",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "description": "Slurm-style job queue for your Mac, so parallel Claude Code sessions do not run it out of memory",
   "author": {
     "name": "PEEKPerformer"

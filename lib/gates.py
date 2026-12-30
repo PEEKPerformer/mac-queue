@@ -9,6 +9,7 @@ from pathlib import Path
 AWAY_S = 60 * float(os.environ.get("MACQ_AWAY", 5))
 NIGHT = tuple(int(hour) for hour in os.environ.get("MACQ_NIGHT", "23-7").split("-"))
 BACKGROUND = 30                 # below this priority a job keeps out of the user's way
+NO_CALL = r"CoreSimulator|/CoreSpeech\.framework/"      # these open the microphone and are no call: simulators, and Siri listening
 SHOWS = r"Keynote|Microsoft PowerPoint|Figma|spot"      # apps that hold the display on while presenting
 
 _seen = {}
@@ -37,11 +38,13 @@ def assertions():
 
 
 def on_call():
-    """The microphone is in use by something other than a simulator."""
+    """What to call the program that has the microphone, or None. During a call that is the calling app, also while Siri listens."""
     for pid in re.findall(r"Created for PID: (\d+)\.\s*\n\s*Resources:[^\n]*audio-in", assertions()):
-        if "CoreSimulator" not in _cached(f"pid {pid}", 600, lambda: _out("/bin/ps", "-o", "command=", "-p", pid)):
-            return True
-    return False
+        path = _cached(f"pid {pid}", 600, lambda: _out("/bin/ps", "-o", "comm=", "-p", pid)).strip()
+        if not re.search(NO_CALL, path):
+            app = re.search(r"/([^/]+)\.app/", path)
+            return app[1] if app else {"avconferenced": "FaceTime"}.get(os.path.basename(path), os.path.basename(path)) or "a program"
+    return None
 
 
 def presenting():
@@ -112,8 +115,8 @@ def ram_gb():
 def for_mac(priority, tonight):
     if priority > 100:                  # the user put it first
         return None
-    if on_call():
-        return "until your call ends (the microphone is in use)"
+    if app := on_call():
+        return f"until your call ends ({app} has the microphone)"
     if presenting():
         return "until you finish presenting"
     if tonight and not (night() and away()):

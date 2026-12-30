@@ -34,6 +34,22 @@ class TooMuch(unittest.TestCase):
     def test_only_the_worst_goes(self):
         self.assertIsNone(gates.too_much(3, 2, 16, 2, is_worst=False))
 
+class Call(unittest.TestCase):
+    def who(self, *paths):
+        text = "".join(f'   pid 6(coreaudiod): [0x1] 00:00:10 PreventUserIdleSystemSleep named: "x"  \n\tCreated for PID: {n}. \n\tResources: audio-in audio-out BuiltInSpeakerDevice \n'
+                       for n, _ in enumerate(paths))
+        with mock.patch.object(gates, "assertions", lambda: text), mock.patch.object(gates, "_cached", lambda name, s, look: paths[int(name.split()[1])] + "\n"):
+            return gates.on_call()
+
+    def test_siri_is_no_call(self):
+        siri = "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd"
+        self.assertIsNone(self.who(siri))
+        self.assertIsNone(self.who("/Library/Developer/CoreSimulator/Volumes/x/mediaserverd", siri))
+        self.assertEqual(self.who(siri, "/Applications/zoom.us.app/Contents/MacOS/zoom.us"), "zoom.us")
+        self.assertEqual(self.who("/usr/libexec/avconferenced"), "FaceTime")
+        self.assertEqual(self.who("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"), "Google Chrome")
+        self.assertEqual(self.who(""), "a program")        # it has just ended: ask again in five seconds
+
 GB = 2**30
 
 @mock.patch.object(runaway, "CLOSE_FOR_S", 0.2)

@@ -181,7 +181,8 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 ## You and the night shift
 
 - While the microphone is in use, or Keynote, PowerPoint, Figma or
-  [Spot](https://github.com/PEEKPerformer/spot) is presenting, no job starts. Running jobs go on.
+  [Spot](https://github.com/PEEKPerformer/spot) is presenting, no job starts. Running jobs go on. `macq queue` names the program that has the
+  microphone. Siri and simulators do not count.
 - A job with a priority under 30 starts only after you have left the keyboard for five minutes or
   locked the screen.
 - A job sent with `--tonight` starts between 23:00 and 7:00, once you are away. In the morning a line
