@@ -1,5 +1,10 @@
-#!/usr/bin/env python3
-"""macq: a Slurm-style job queue for this Mac.
+#!/bin/sh
+''':'
+# A Python of the Mac itself, cut off from the project it is called in: a pyenv shim or a secrets.py there must not break it.
+for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do [ -x "$p" ] && exec "$p" -I "$0" "$@"; done
+echo "no Python found. Run: xcode-select --install" >&2; exit 127
+'''
+__doc__ = """macq: a Slurm-style job queue for this Mac.
 
     macq submit [-p PROFILE] [--mem GB] [--cpu N] [--time 2h] [--after ID] [-n NAME]
                 [--priority 0-100 --why REASON] [--tonight]
@@ -36,7 +41,7 @@ macOS has no hard memory limits, so each job is watched instead. One that takes 
 than it asked for goes on, and counts with what it takes; it is stopped only if the
 Mac is about to run out of memory, or if it runs away.
 """
-import argparse, ctypes, fcntl, json, math, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time, traceback
+import argparse, ctypes, fcntl, json, math, os, re, resource, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time, traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
@@ -122,9 +127,10 @@ def pueue(*args, check=True):
     except FileNotFoundError:
         sys.exit("macq: pueue is not installed. Run: brew install pueue")
     if check and r.returncode:
-        if "socket" in r.stderr or "connect" in r.stderr.lower():
-            sys.exit("macq: the pueue daemon is not running. Run: macq setup")
-        sys.exit(f"macq: pueue {args[0]} failed: {(r.stderr or r.stdout).strip()}")
+        said = re.sub(r"\x1b\[[\d;]*m", "", r.stderr or r.stdout).strip()
+        if args[0] == "status" or re.search(r"socket|connect|configuration", said, re.I):
+            sys.exit("macq: the queue is not running. Run: macq setup")
+        sys.exit(f"macq: pueue {args[0]} failed: {said[:300]}")
     return r.stdout
 
 
@@ -219,12 +225,17 @@ def submit(a):
     if not (on and on.slurm) and (cpu > most[0] or mem > most[1]):
         sys.exit(f"macq: {cpu} cpu / {mem:g} GB is more than {on.name if on else 'this Mac'} gives jobs ({most[0]} cpu / {most[1]:g} GB). "
                  "Make the job smaller or run it on another machine.")
+    profile = a.profile
+    if locks == ["xcode"] and forecast.is_no_xcode(command):
+        profile, locks = "light", []                 # its CPUs and memory are given below
     if a.priority is not None and not a.why and not caller()["user"]:
         sys.exit("macq: say why with --why, so the other sessions can judge it against their own jobs")
     priority = 50 if a.priority is None else a.priority
     groups, tasks = snapshot()
     if GROUP not in groups:
-        pueue("group", "add", GROUP, "--parallel", "50", check=False)     # another session may be adding it too; heavy does the limiting, not pueue
+        pueue("group", "add", GROUP, "--parallel", "0", check=False)     # no limit: jobs wait in there too. Another session may be adding it too; heavy does the limiting, not pueue
+    elif groups[GROUP].get("parallel_tasks"):       # made by a version that set 50: as many waiting jobs jammed the queue
+        pueue("parallel", "-g", GROUP, "0", check=False)
     for i in a.after or []:
         if i not in tasks:
             sys.exit(f"macq: no job {i} to wait for")
@@ -241,7 +252,7 @@ def submit(a):
         print(f"packed {count} file{'s' * (count != 1)}, {size / 2**20:.1f} MB")
     limit = a.time or (2 * 3600 if on and on.slurm else 12 * 3600)
     like = forecast.likes(command, name, Path.cwd())
-    learned = None if on or "sim" in locks else forecast.needs(history(), like)         # a simulator's memory is not the job's own
+    learned = None if on or "sim" in locks or forecast.is_elsewhere(command) else forecast.needs(history(), like)         # a simulator's memory is not the job's own
     book = min(learned, h.CAP_MEM) if learned else mem
     if on:
         keep(h, key, on=on.name, gpu=a.gpu, bring=a.bring or [], bundle=str(bundle) if bundle else None, limit=limit, name=name)
@@ -249,7 +260,7 @@ def submit(a):
          cpu=cpu, mem=book, locks=locks, like=like)
     if learned and abs(book - mem) >= 0.2:
         print(f"set aside {book:g} GB for it, going by what it used before; it is stopped only beyond {max(mem, book):g}")
-    inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", a.profile, "--cpu", str(cpu),
+    inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", profile, "--cpu", str(cpu),
                         "--mem", f"{max(mem, book):g}", "--time", str(limit), "--", command])
     args = ["add", "-p", "-g", GROUP, "-l", name]
     for i in a.after or []:
@@ -270,7 +281,7 @@ def submit(a):
             print(line[at]["when"])
     if groups.get(GROUP, {}).get("status") == "Paused":
         print("The queue is paused, so nothing starts until: macq resume")
-    print(f"macq wait {job}   (run this in the background to be told when it ends)")
+    print(f"macq wait {job}   (returns when the job ends)")
 
 
 def the_machine(name):
@@ -642,6 +653,9 @@ def wait(a):
     except ValueError:
         sys.exit("macq: a job is a number, or CLUSTER:NUMBER for one that macq did not send")
     known(a.ids)
+    for r in states()[3]:
+        if r["id"] in a.ids and r["state"] == "PENDING":
+            print(f"job {r['id']} {r['name']} waits: {r['detail']}", flush=True)
     pueue("wait", "-q", *map(str, a.ids), check=False)
     rows, worst = {r["id"]: r for r in states()[3]}, 0
     for i in a.ids:
@@ -835,7 +849,7 @@ def setup(a):
         service.install()
     except RuntimeError as e:
         sys.exit(f"macq: {e}")
-    pueue("group", "add", GROUP, "--parallel", "50", check=False)
+    pueue("group", "add", GROUP, "--parallel", "0", check=False)
     pueue("start", "-g", GROUP, check=False)
     print("pueue runs as a service of mac-queue now and starts when you log in")
     events.log("setup")
@@ -880,6 +894,9 @@ def _check(_):
 
 def _event(_):
     d = json.load(sys.stdin)
+    if d["e"] == "session":
+        (events.ROOT / "sessions").mkdir(parents=True, exist_ok=True)
+        (events.ROOT / "sessions" / str(os.getppid())).touch()
     events.log(d.pop("e"), **d)
 
 
@@ -1106,8 +1123,10 @@ def family(me):
         for pid in kids.get(todo.pop(), []):
             found.add(pid)
             todo.append(pid)
+    h = heavy()
+    since = h.began(me) or 0
     for pid, ppid, _ in rows:
-        if ppid == 1 and pid not in found and footprint(pid) > 0.3 * 2**30:
+        if ppid == 1 and pid not in found and (h.began(pid) or 0) >= since and footprint(pid) > 0.3 * 2**30:
             home = runaway.home_of(runaway.exe(pid))
             if runaway.responsible(pid) in found or home and any(runaway.home_of(runaway.exe(p)) == home for p in found):
                 found.add(pid)
@@ -1161,7 +1180,7 @@ def _guard(a):
         os.setpgrp()
     stop = {"why": None, "code": 0, "at": 0}
     limit, peak, sims, began = a.mem * 2**30, 0, 0, time.time()
-    known, ram, tight = about(h, a.key), gates.ram_gb(), 0
+    known, ram, tight, critical = about(h, a.key), gates.ram_gb(), 0, 0
     leans = os.environ.pop("HEAVYQ_TIGHT", None) == "1"
     has_sim = "sim" in (known.get("locks") or [])
     booked = known.get("mem", a.mem)
@@ -1179,7 +1198,15 @@ def _guard(a):
     signal.signal(signal.SIGTERM, lambda *_: halt("told to stop", 143))
     # A job runs like any other command. Only one that keeps out of the user's way anyway takes what CPU time is left.
     behind = ["/usr/sbin/taskpolicy", "-c", "utility"] if known.get("priority", 50) < gates.BACKGROUND or known.get("tonight") else []
-    child = subprocess.Popen([*behind, "/bin/zsh", "-c", a.cmd[-1]])
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)             # launchd gives 256, a terminal a million
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)), hard))
+    except (ValueError, OSError):
+        pass
+    shell = os.environ.get("SHELL", "")                                 # Claude uses it too, so the command was written for it
+    if os.path.basename(shell) not in ("bash", "zsh") or not os.access(shell, os.X_OK):
+        shell = "/bin/zsh"
+    child = subprocess.Popen([*behind, shell, "-c", a.cmd[-1]])
     subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(child.pid)])      # no idle sleep mid-job
     look = 0.2                              # look early once, so short jobs get a peak too
     while True:
@@ -1199,8 +1226,9 @@ def _guard(a):
             worst = rebook(h, now / 2**30, over)
             booked = max(booked, now / 2**30)
             level = gates.danger(h)
-            tight = tight + 1 if level else 0
-            why = gates.too_much(now / 2**30, a.mem, ram, level if tight >= 3 else 0, over >= worst, leans)
+            tight, critical = tight + 1 if level else 0, critical + 1 if level == 2 else 0          # a moment is not enough for either
+            level = 2 if critical >= 3 else 1 if tight >= 3 else 0
+            why = gates.too_much(now / 2**30, a.mem, ram, level, over >= worst, leans)
             if why:
                 halt(f"using {now / 2**30:.1f} GB of the {a.mem:g} GB it asked for, {why}", 137)
         if stop["why"] and time.time() - stop["at"] > GRACE:

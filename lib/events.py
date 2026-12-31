@@ -91,13 +91,33 @@ def users():
     return {name: round(size / 2**30, 2) for name, size in top if size > 2**27}, claude, every
 
 
+def sessions(every):
+    """The processes that said they are a Claude session, whatever they are called: the mod calls macq from within one."""
+    known = set()
+    for path in (ROOT / "sessions").glob("*"):
+        pid, said = int(path.name), time.time() - path.stat().st_mtime
+        if pid in every and every[pid][1] >= said - 5:
+            known.add(pid)
+        else:
+            path.unlink(missing_ok=True)
+    return known
+
+
+def paging():
+    """Counters since the Mac started. Their growth may say better than the pressure level whether somebody waits for memory."""
+    out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=10, env=gates.PLAIN).stdout
+    return {short: int(found[1]) if (found := re.search(rf"^{name}:\s+(\d+)", out, re.M)) else None
+            for name, short in (("Swapins", "swapins"), ("Swapouts", "swapouts"), ("Decompressions", "decompressions"))}
+
+
 def sample(running):
-    level, free, used, limit, size, swap, load, boot = _sysctl(
+    level, free, used, limit, size, swap, load, boot, segments, most = _sysctl(
         "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level", "vm.compressor.pages_compressed",
-        "vm.compressor.pages_compressed_limit", "hw.memsize", "vm.swapusage", "vm.loadavg", "kern.boottime")
+        "vm.compressor.pages_compressed_limit", "hw.memsize", "vm.swapusage", "vm.loadavg", "kern.boottime",
+        "vm.compressor.segment.total", "vm.compressor.segment.limit")
     try:
         top, claude, every = users()
-        programs.learn(FOLDER / "programs.json", programs.look(every), time.time(), int(size) / 2**30, os.cpu_count() or 4,
+        programs.learn(FOLDER / "programs.json", programs.look(every, sessions=sessions(every)), time.time(), int(size) / 2**30, os.cpu_count() or 4,
                        is_crowded=os.getloadavg()[0] > (os.cpu_count() or 4))
     except subprocess.TimeoutExpired:           # so busy that ps does not answer: then the rest matters all the more
         top, claude = {}, None
@@ -106,6 +126,7 @@ def sample(running):
     return {
         "t": round(time.time(), 1), "boot": int(re.search(r"sec = (\d+)", boot)[1]), "pressure": int(level),
         "free": round(int(free) / 100 * int(size) / 2**30, 1), "compressed": round(int(used) / max(1, int(limit)), 3),
+        "segments": round(int(segments) / max(1, int(most)), 3), **paging(),
         "swap": round(float(swapped[1]) / 1024, 1) if swapped else 0, "disk": round(disk.f_bavail * disk.f_frsize / 1e9),
         "load": float(load.strip("{} ").split()[0]), "battery": int(battery[1]) if battery else None,
         "power": battery[2] if battery else None, "awake": gates.stays_on()[1], "display": display.asleep(), "claude": claude, "top": top, "jobs": running,
@@ -147,7 +168,7 @@ def take_sample(running, level=None, tell=None):
         _append(name, now, must_last=True)
         woke = display.tend(ROOT / "display.json", compressed_gb, int(_sysctl("hw.memsize")[0]) / 2**30, gates.away)
         if level and tell:
-            runaway.check(ROOT / "growth.json", lambda: users()[2], level, gates.ram_gb(), tell)
+            runaway.check(ROOT / "growth.json", lambda: users()[2], level, gates.ram_gb(), tell, sessions=sessions(users()[2]))
         if woke:
             log("display", before=round(woke[0], 1), after=round(woke[1], 1))
         return "new day" if new_day else True

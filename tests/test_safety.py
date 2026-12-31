@@ -40,11 +40,21 @@ class TooMuch(unittest.TestCase):
         self.assertIsNone(gates.too_much(0.5, 1, 16, 2, leans=True))         # a small one is not what fills the Mac
 
 class Call(unittest.TestCase):
-    def who(self, *paths):
-        text = "".join(f'   pid 6(coreaudiod): [0x1] 00:00:10 PreventUserIdleSystemSleep named: "x"  \n\tCreated for PID: {n}. \n\tResources: audio-in audio-out BuiltInSpeakerDevice \n'
+    def who(self, *paths, held="00:00:10"):
+        text = "".join(f'   pid 6(coreaudiod): [0x1] {held} PreventUserIdleSystemSleep named: "x"  \n\tCreated for PID: {n}. \n\tResources: audio-in audio-out BuiltInSpeakerDevice \n'
                        for n, _ in enumerate(paths))
         with mock.patch.object(gates, "assertions", lambda: text), mock.patch.object(gates, "_cached", lambda name, s, look: paths[int(name.split()[1])] + "\n"):
             return gates.on_call()
+
+    def test_who_always_listens_is_no_call(self):
+        path = "/Applications/Talon.app/Contents/MacOS/Talon"
+        self.assertEqual(self.who(path), "Talon")
+        self.assertIsNone(self.who(path, held="03:10:00"))
+
+    def test_settings_that_make_no_sense(self):
+        for name, value, want in (("MACQ_NIGHT", "22:30-6:30", (22, 6)), ("MACQ_NIGHT", "22", (23, 7)), ("MACQ_NIGHT", "", (23, 7))):
+            with mock.patch.dict(os.environ, {name: value}):
+                self.assertEqual(gates._setting(name, r"\s*(\d+)(?::\d+)?\s*-\s*(\d+)", (23, 7)), want)
 
     def test_siri_is_no_call(self):
         siri = "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd"
@@ -67,6 +77,21 @@ class Runaway(unittest.TestCase):
         found = runaway.commands(every, lambda p: paths.get(p, ""), lambda p: 680)
         self.assertEqual(found, {3: (2, {3, 4, 5, 7}, False)})                                       # not the user's Figma, not the MCP server
         self.assertEqual(runaway.commands(every, lambda p: "", lambda p: 4 if p == 8 else 680)[3][1], {3, 4, 5, 8})
+
+    def test_never_what_was_there_before(self):
+        path = lambda p: {4: "/Users/x/Applications/PyCharm.app/x", 8: "/Users/x/Applications/Figma.app/x", 5: "/Users/x/pw/A.app/x", 9: "/Users/x/pw/B.app/x"}.get(p, "")
+        every = {2: (0, 99, 0, 0, ["claude"]), 3: (2, 50, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 49, 0, 0, ["inspect"]), 5: (3, 49, 0, 0, ["a"]),
+                 8: (1, 40, 0, 9 * GB, ["Figma"]), 9: (1, 5000, 0, 9 * GB, ["b"])}
+        self.assertEqual(runaway.commands(every, path, lambda p: 0)[3][1], {3, 4, 5})
+
+    def test_a_session_by_another_name(self):
+        every = {2: (0, 99, 0, 0, ["node", "/x/cli.js"]), 3: (2, 50, 0, 0, ["/bin/zsh", "-c", "x"])}
+        self.assertEqual((runaway.commands(every, lambda p: ""), set(runaway.commands(every, lambda p: "", sessions={2}))), ({}, {3}))
+
+    def test_large_but_steady(self):
+        every = {2: (0, 9, 0, 0, ["claude"]), 3: (2, 9, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 9, 0, 9 * GB, ["model"])}
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(runaway.check(Path(d, "s"), lambda: every, lambda: 1, 16, self.fail, wait=lambda s: None, kill=self.fail), [])
 
     def test_two_sessions_with_the_same_browser(self):
         path = lambda p: "/Users/x/pw/Playwright.app/x" if p in (4, 6) else "/Users/x/pw/GPU.xpc/x" if p == 7 else ""

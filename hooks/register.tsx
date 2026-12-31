@@ -43,6 +43,8 @@ let tabs: Tabs = {}
 let memoryAskedAt = -Infinity
 /** Whether Claude is in a turn, which Escape at the prompt would stop. */
 let isWorking = false
+/** Without a person, as under `claude -p`, the session ends with its turn, and nothing can tell it later that a job is done. */
+let isInteractive = true
 /** Whether this session has said that the queue is down, so it says it once. */
 let hasWarned = false
 
@@ -364,7 +366,10 @@ async function check($: EngineInterface, command: string, isMain: boolean): Prom
       "macq submit -p build|test|sim|ml (or --cpu N --mem GB) -n NAME --priority N --why REASON -- 'COMMAND'. " +
       'You set the priority, 0 to 100 with 50 as normal: judge how soon somebody needs this result against the jobs above, ' +
       'and say who and by when in the reason, which the other sessions read. Then run ' +
-      '`macq wait ID` with run_in_background so you are told when it ends. Do not poll, and go on with other work, more jobs included. ' +
+      (isInteractive
+        ? '`macq wait ID` with run_in_background so you are told when it ends. Do not poll, and go on with other work, more jobs included. '
+        : '`macq wait ID` in the foreground, with the longest timeout the tool allows and again if it runs out: this session ends with its turn, so nothing could tell you later. ') +
+      (now.isPaused ? 'The queue is paused since a restart: `macq resume` starts it again. ' : '') +
       "If this command is really quick, run it again with MACQ_SKIP=1 in front, and leave a note so the list gets fixed: macq note 'WHY'.",
   }
 }
@@ -400,6 +405,7 @@ export const register: Register = on => {
       immediate: true,
     })
     costSince = await $.clock.now()
+    isInteractive = e.isInteractive
     void record($, { e: 'session', session: await $.session.id(), interactive: e.isInteractive, version: await version($) })
     if (e.isInteractive) {
       void refresh($).catch(() => {})

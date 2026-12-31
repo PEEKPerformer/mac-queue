@@ -18,6 +18,7 @@ RUNNERS = {"python", "node", "ruby", "perl", "java", "deno", "bun", *SHELLS}
 WRAPPERS = {"nohup", "time", "nice", "env", "caffeinate", "npx", "uvx", "bunx", "uv", "sudo", "timeout", "gtimeout", "taskpolicy", "login", "xargs"}
 VALUED = {"-W", "-X", "-r", "--require", "--import", "--loader"}          # flags of the runners that take the next word
 SCRIPT = re.compile(r"\.(py|sh|zsh|bash|[cm]?[jt]sx?|rb|pl|command)$")
+ELSEWHERE = {"docker", "podman", "nerdctl", "gradle", "gradlew", "ollama", "bazel"}        # these have a daemon do the work, whose memory is not seen here
 SERVES = {"dev", "serve", "server", "start", "watch", "preview", "mcp", "lsp"}
 
 
@@ -57,7 +58,7 @@ def cwd(pid):
     return buf.raw[152:1176].split(b"\0")[0].decode(errors="replace") if _libproc.proc_pidinfo(int(pid), 9, ctypes.c_uint64(0), buf, 2352) > 152 else ""
 
 
-def look(processes, folder_of=cwd):
+def look(processes, folder_of=cwd, sessions=()):
     """{key: (GB, CPUs, runs for long)} of what the sessions run right now. processes: {pid: (ppid, age, cpu, bytes, argv)}
 
     Each program is kept for the folder it ran in, as `folder: name`, and one that is the same everywhere also by its name.
@@ -87,7 +88,7 @@ def look(processes, folder_of=cwd):
                 found[one] = (max(before[0], gb), max(before[1], cpu), before[2] or age > SERVER_S)
 
     for pid, (_, _, _, _, argv) in processes.items():
-        if argv and (os.path.basename(argv[0]) == "claude" or "_guard" in argv[:4]):        # run by a session, or queued by one
+        if argv and (os.path.basename(argv[0]) == "claude" or pid in sessions or "_guard" in argv[:4]):        # run by a session, or queued by one
             for kid in kids.get(pid, []):
                 line = processes[kid][4]
                 if line and os.path.basename(line[0]).lstrip("-") in SHELLS and "-c" in line[:3]:       # a command, not an MCP server
@@ -112,6 +113,8 @@ def judge(name, one, ram_gb, cpus):
         return "huge"
     if one["gb"] >= max(1, ram_gb / 16) or (one["cpu"] or 0) >= cpus / 2 and one["gb"] >= 0.5:
         return "heavy"
+    if name.split(": ")[-1].split()[0] in ELSEWHERE:
+        return None
     # Calling a program light takes more: one that is starved for CPUs looks small.
     return "light" if len(fair) >= 2 * ENOUGH and max(look[0] for look in seen) < 0.5 and max(look[1] for look in fair) < 1.5 else None
 

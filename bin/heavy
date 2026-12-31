@@ -1,5 +1,10 @@
-#!/usr/bin/env python3
-"""heavy: a one-machine job queue, so parallel agents cannot flatten this Mac.
+#!/bin/sh
+''':'
+# A Python of the Mac itself, cut off from the project it is called in: a pyenv shim or a secrets.py there must not break it.
+for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do [ -x "$p" ] && exec "$p" -I "$0" "$@"; done
+echo "no Python found. Run: xcode-select --install" >&2; exit 127
+'''
+__doc__ = """heavy: a one-machine job queue, so parallel agents cannot flatten this Mac.
 
     heavy run -p build -- xcodebuild ...     wait for a slot, then run
     heavy status                             who is running, who is waiting
@@ -22,7 +27,7 @@ after every job that used one: booted and idle, a simulator still holds about 3.
 
 Exit code is the command's own. 124 = ran past --timeout, 75 = never got a slot.
 """
-import argparse, ctypes, fcntl, json, os, shutil, signal, subprocess, sys, time
+import argparse, ctypes, fcntl, json, os, re, shutil, signal, subprocess, sys, time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -33,17 +38,24 @@ try:                       # reasons to hold a job that has room: see lib/gates.
 except ImportError:
     gate = None
 
+
+def number(name, default):
+    """A setting. 8GB counts as 8, and what is no number at all counts as not set: a typo must not stop the queue."""
+    found = re.match(r"\s*(\d+(?:\.\d+)?)", os.environ.get(name) or "")
+    return float(found[1]) if found else default
+
+
 ROOT = Path(os.environ.get("HEAVYQ_DIR", Path.home() / ".cache/heavyq"))
-CAP_CPU = int(os.environ.get("HEAVYQ_CPU", max(2, (os.cpu_count() or 4) - 4)))
-CAP_MEM = float(os.environ.get("HEAVYQ_MEM") or os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**31)
+CAP_CPU = max(1, int(number("HEAVYQ_CPU", max(2, (os.cpu_count() or 4) - 4))))
+CAP_MEM = number("HEAVYQ_MEM", os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**31)
 RAM_GB = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
 RESERVE_GB = min(4, 0.15 * RAM_GB)       # left for everything outside the queue
 COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 macOS panics
 SETTLE_S = 45            # a job this young has not taken its memory yet
 SPARE_GB = min(2.5, 0.1 * RAM_GB)        # the same beyond the budget, where only room_gb counts
-PATIENCE_S = float(os.environ.get("HEAVYQ_PATIENCE", 300))       # no job waits longer than this for CPUs alone: work outside the queue does not wait either
+PATIENCE_S = number("HEAVYQ_PATIENCE", 300)       # no job waits longer than this for CPUs alone: work outside the queue does not wait either
 QUICK_S = 30             # a job known to be over in this time costs the others next to nothing
-STAGGER_S = float(os.environ.get("HEAVYQ_STAGGER", 15))          # over the budget one job starts at a time, so that the next look sees the last one
+STAGGER_S = number("HEAVYQ_STAGGER", 15)          # over the budget one job starts at a time, so that the next look sees the last one
 CPUS = os.cpu_count() or 4
 MIN_DISK_GB = max(4, min(10, shutil.disk_usage("/").total / 1e9 / 50))      # macOS needs some for swap
 STEP = 10**15            # one point of priority, in ns: more than any job may wait
@@ -96,6 +108,19 @@ def born(pid):
     return f"{DAYS[at.tm_wday]} {MONTHS[at.tm_mon - 1]} {at.tm_mday} {time.strftime('%H:%M:%S %Y', at)}"
 
 
+def began(pid):
+    """Process start in microseconds, or None if it is gone. `born` is the same as text in local time, which differs between
+    two sessions in different time zones; it is only kept for copies of this file that know nothing else."""
+    info = ctypes.create_string_buffer(136)
+    if LIBC.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), info, 136) != 136 or int.from_bytes(info.raw[4:8], "little") == 5:
+        return None
+    return int.from_bytes(info.raw[120:128], "little") * 10**6 + int.from_bytes(info.raw[128:136], "little")
+
+
+def lives(job, who="pid", text="born", at="began"):
+    return began(job[who]) == job[at] if job.get(at) else born(job[who]) == job[text]
+
+
 def save(job):
     path = ROOT / "jobs" / f"{job['id']}.json"
     tmp = path.with_suffix(".tmp")
@@ -108,7 +133,7 @@ def drop(job):
 
 
 def kill_group(job, sig):
-    if job.get("child") and born(job["child"]) == job.get("child_born"):
+    if job.get("child") and lives(job, "child", "child_born", "child_began"):
         try:
             os.killpg(job["child"], sig)
         except (ProcessLookupError, PermissionError):
@@ -125,7 +150,7 @@ def load():
         except (ValueError, KeyError, TypeError):       # a crash of the Mac can leave a file empty
             p.unlink(missing_ok=True)
             continue
-        if born(job["pid"]) == job["born"]:
+        if lives(job):
             jobs.append(job)
         else:
             kill_group(job, signal.SIGKILL)
@@ -152,8 +177,12 @@ def free_gb():
 def compressed():
     """How full the kernel's table of compressed memory is, 0 to 1. At 1 macOS panics, whatever is free."""
     fake = os.environ.get("HEAVYQ_COMPRESSED")
-    limit = sysctl("vm.compressor.pages_compressed_limit")
-    return float(fake) if fake else sysctl("vm.compressor.pages_compressed") / limit if limit else 0
+    if fake:
+        return float(fake)
+    # It ends at whichever is full first: the pages, or the segments they are packed in, which badly compressible memory fills sooner.
+    limits = [(sysctl("vm.compressor.pages_compressed"), sysctl("vm.compressor.pages_compressed_limit")),
+              (sysctl("vm.compressor.segment.total"), sysctl("vm.compressor.segment.limit"))]
+    return max((used / limit for used, limit in limits if limit), default=0)
 
 
 def room_gb():
@@ -171,7 +200,7 @@ def busy():
 def has_memory(me, running, ahead_gb=0):
     """Whether the memory for this job is really there, whatever the budget says."""
     young = sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S)
-    return (pressure() < 2 and compressed() < COMPRESSED_MAX / 2
+    return (pressure() < 2 and compressed() < COMPRESSED_MAX
             and me["mem"] + ahead_gb + young <= room_gb() - SPARE_GB)
 
 
@@ -206,7 +235,7 @@ def may_lean(job, waited=None):
     2.5 GB and more, free memory fell by about half of what the job took. In the end one job alone always gets its turn, as it
     would without a queue: on a small Mac the memory may never be there. _guard stops it if the Mac gets into danger."""
     waited = time.time() - job["since"] if waited is None else waited
-    return (bool(job.get("leans")) and pressure() < 4 and compressed() < COMPRESSED_MAX / 2
+    return (bool(job.get("leans")) and pressure() < 4 and compressed() < COMPRESSED_MAX
             and (waited > patience(job) and job["mem"] / 2 <= free_gb() - RAM_GB / 10 or waited > 3 * PATIENCE_S))
 
 
@@ -214,7 +243,7 @@ def squeezes_in(me, running, ahead):
     """Whether a small job may start although memory is short. macOS can report that for hours without a single job running,
     and waiting changes nothing about it. Alone, in memory that is really there, and in turn: a smaller one in front goes first."""
     return (not running and me["mem"] <= RAM_GB / 16 and me["mem"] <= room_gb() - SPARE_GB / 2
-            and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX / 2
+            and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX
             and not any("sent" in j and not j["locks"] and j["mem"] <= me["mem"] or may_lean(j) for j in ahead))
 
 
@@ -240,7 +269,7 @@ def blocked_by(me, jobs):
         # A job ahead that only waits for CPUs gets the next ones: small jobs that slip past it one by one would keep it out.
         taken, left = {lock for j in running for lock in j["locks"]}, CAP_MEM - sum(j["mem"] for j in running)
         if any("sent" in j and not taken & set(j["locks"]) and j["mem"] <= left and time.time() - j["since"] < PATIENCE_S + 30 for j in ahead):
-            return "busy CPUs (kept for a job ahead)"
+            return f"a job ahead (it waits for {(blocked_by(ahead[0], jobs) or 'its start').split(' (')[0]})"
         # Beyond the budget everything has to be really there: idle CPUs, and memory for this job and those in front.
         just_started = any(time.time() - j["since"] < STAGGER_S for j in running)
         patient = time.time() - me["since"] > PATIENCE_S
@@ -286,13 +315,9 @@ def run(a):
         sys.exit("heavy: nothing to run")
     if os.environ.get("HEAVYQ_JOB"):          # already inside a job: no second slot
         os.execvp(cmd[0], cmd)
-    free = shutil.disk_usage(Path.home()).free / 1e9
-    if free < MIN_DISK_GB:
-        sys.exit(f"heavy: only {free:.0f} GB of disk left, refusing to start")
-
     cpu, mem, locks = PROFILES[a.profile]
     sent = a.sent or time.time_ns()
-    me = dict(id=f"{os.getpid()}", sent=sent, leans=bool(a.sent), takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()),
+    me = dict(id=f"{os.getpid()}", sent=sent, leans=bool(a.sent), takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()), began=began(os.getpid()),
               state="wait", profile=a.profile, locks=locks, since=time.time(), cwd=os.getcwd(),
               cpu=min(a.cpu or cpu, CAP_CPU), mem=min(a.mem or mem, CAP_MEM), cmd=" ".join(cmd)[:300])
 
@@ -315,7 +340,8 @@ def run(a):
             if (held or "wait") != me.get("held", "wait"):    # held jobs keep no room from the others
                 me.update(state="held" if held else "wait", held=held or "wait")
                 save(me)
-            why = held or blocked_by(me, jobs)
+            disk = shutil.disk_usage(Path.home()).free / 1e9
+            why = held or (f"disk space (only {disk:.0f} GB left)" if disk < MIN_DISK_GB else None) or blocked_by(me, jobs)
             idle = why and not held and has_memory(me, [j for j in jobs if j["state"] == "run"])
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
@@ -326,7 +352,7 @@ def run(a):
                 except OSError as e:
                     drop(me)
                     sys.exit(f"heavy: {e}")
-                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, wasted={w: round(s) for w, s in wasted.items() if s >= 1}, crowded=round(crowded), state="run", since=time.time(), child=child.pid, child_born=born(child.pid))
+                me.update(waits={w: round(s) for w, s in waits.items() if s >= 1}, wasted={w: round(s) for w, s in wasted.items() if s >= 1}, crowded=round(crowded), state="run", since=time.time(), child=child.pid, child_born=born(child.pid), child_began=began(child.pid))
                 save(me)
                 break
         if why.split(" (")[0] != said:

@@ -6,10 +6,17 @@ import subprocess
 import time
 from pathlib import Path
 
-AWAY_S = 60 * float(os.environ.get("MACQ_AWAY", 5))
-NIGHT = tuple(int(hour) for hour in os.environ.get("MACQ_NIGHT", "23-7").split("-"))
+def _setting(name, pattern, default):
+    """What is set, or the default for what makes no sense: a typo must not stop the queue."""
+    found = re.match(pattern, os.environ.get(name) or "")
+    return tuple(float(part) for part in found.groups()) if found else default
+
+
+AWAY_S = 60 * _setting("MACQ_AWAY", r"\s*(\d+(?:\.\d+)?)", (5,))[0]
+NIGHT = tuple(int(hour) % 24 for hour in _setting("MACQ_NIGHT", r"\s*(\d+)(?::\d+)?\s*-\s*(\d+)", (23, 7)))
 BACKGROUND = 30                 # below this priority a job keeps out of the user's way
-NO_CALL = r"CoreSimulator|/CoreSpeech\.framework/"      # these open the microphone and are no call: simulators, and Siri listening
+CALL_H = 3                      # who holds the microphone for longer always does: a dictation tool, a recorder
+NO_CALL = "|".join(filter(None, [r"CoreSimulator|/CoreSpeech\.framework/", os.environ.get("MACQ_NOT_CALLS")]))      # these open the microphone and are no call: simulators, and Siri listening
 SHOWS = "|".join(filter(None, [r"Keynote|Microsoft PowerPoint|Figma|spot", os.environ.get("MACQ_SHOWS")]))      # apps that hold the display on while presenting
 
 _seen = {}
@@ -42,7 +49,9 @@ def assertions():
 
 def on_call():
     """What to call the program that has the microphone, or None. During a call that is the calling app, also while Siri listens."""
-    for pid in re.findall(r"Created for PID: (\d+)\.\s*\n\s*Resources:[^\n]*audio-in", assertions()):
+    for hours, pid in re.findall(r"\] (\d+):\d\d:\d\d [^\n]*\n\s*Created for PID: (\d+)\.\s*\n\s*Resources:[^\n]*audio-in", assertions()):
+        if int(hours) >= CALL_H:
+            continue
         path = _cached(f"pid {pid}", 600, lambda: _out("/bin/ps", "-o", "comm=", "-p", pid)).strip()
         if not re.search(NO_CALL, path):
             app = re.search(r"/([^/]+)\.app/", path)

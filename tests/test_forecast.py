@@ -54,6 +54,11 @@ class Forecast(unittest.TestCase):
         self.assertGreater(f.needs(wild, ["a"]), 8)                          # they are not
         self.assertEqual(f.needs(steady + [run("a", 9)] + [run("a", 2)] * 5, ["a"]), 2.2)     # old runs do not count
         self.assertIsNone(f.needs([{"like": ["a"], "ran": 1, "peak": 4, "on": "pc"}, {"like": ["a"], "ran": 1}], ["a"]))
+    def test_what_kind_of_command(self):
+        for command, alone in {"cargo build --release": True, "cd web && npx tsc -b": True, "./gradlew build": True, "FOO=1 go test ./...": True, "xcodebuild build": False,
+                               "./build.sh": False, "npm run build": False, "cargo tauri build": False, "swift build": False}.items():
+            self.assertEqual(f.is_no_xcode(command), alone, command)
+        self.assertEqual([f.is_elsewhere(c) for c in ("docker compose up", "cd x && ./gradlew build", "python3 docker.py")], [True, True, False])
     def test_roughly(self):
         self.assertEqual([f.roughly(s) for s in (2, 23, 88, 91, 600, 4000)], ["5s", "25s", "90s", "2m", "10m", "1h05m"])
 

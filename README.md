@@ -13,7 +13,7 @@ shortened.
 
 ## Install
 
-You need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.287 or later. On a Mac with an Intel chip
+You need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.333 or later. On a Mac with an Intel chip
 Homebrew has to build pueue itself, which takes a while.
 
 ```bash
@@ -27,8 +27,9 @@ Then, in a new Claude Code session, ask Claude to run `macq setup`. It starts
 gives background services, and all they start, the CPUs last. On a busy Mac jobs ran six times slower
 that way.
 
-If Claude asks for permission each time it uses the queue, add `Bash(macq:*)` to the allowed
-tools with `/permissions`.
+Claude asks for permission as for any other command. To be asked less, allow what only looks, with
+`/permissions`: `Bash(macq queue:*)`, `Bash(macq wait:*)`, `Bash(macq log:*)` and `Bash(macq board:*)`.
+Do not allow `Bash(macq:*)`: `macq submit` runs any command it is given, so that would allow them all.
 
 ## What it does
 
@@ -191,7 +192,8 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 
 - While the microphone is in use, or Keynote, PowerPoint or Figma is presenting, no job starts. Running
   jobs go on. `macq queue` names the program that has the microphone. Siri and simulators do not count.
-  Set `MACQ_SHOWS` to the names of other apps you present with, separated by `|`.
+  Set `MACQ_SHOWS` to the names of other apps you present with, separated by `|`. A program that holds
+  the microphone for more than three hours, such as a dictation tool, does not count either.
 - A job with a priority under 30 starts only after you have left the keyboard for five minutes or
   locked the screen.
 - A job sent with `--tonight` starts between 23:00 and 7:00, once you are away. In the morning a line

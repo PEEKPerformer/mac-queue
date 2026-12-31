@@ -35,10 +35,12 @@ def home_of(path):
     """The folder a program's bundle lies in, if it is not one that programs share."""
     parts = Path(path).parts
     at = next((i for i, part in enumerate(parts) if part.endswith((".app", ".xpc", ".framework"))), None)
-    return None if at is None or path.startswith(SYSTEM) else str(Path(*parts[:at]))
+    if at is None or path.startswith(SYSTEM) or parts[at - 1] == "Applications":       # ~/Applications holds apps of all kinds
+        return None
+    return str(Path(*parts[:at]))
 
 
-def commands(every, path_of=exe, responsible_for=responsible, helper_gb=0.3):
+def commands(every, path_of=exe, responsible_for=responsible, helper_gb=0.3, sessions=()):
     """{pid of its shell: (pid of its session, all its processes, whether the queue runs it)}, with helpers launchd started for it."""
     kids = {}
     for pid, (ppid, *_) in every.items():
@@ -59,7 +61,7 @@ def commands(every, path_of=exe, responsible_for=responsible, helper_gb=0.3):
         queued = "_guard" in argv[:4]
         if only and pid != int(only):
             continue
-        if argv and (os.path.basename(argv[0]) == "claude" or queued):
+        if argv and (os.path.basename(argv[0]) == "claude" or pid in sessions or queued):
             for kid in kids.get(pid, []):
                 line = every[kid][4]
                 if line and os.path.basename(line[0]).lstrip("-") in SHELLS and "-c" in line[:3]:
@@ -67,7 +69,9 @@ def commands(every, path_of=exe, responsible_for=responsible, helper_gb=0.3):
     loose = [pid for pid in kids.get(1, []) if every[pid][3] > helper_gb * 2**30]
     for pid in loose:
         by, home, close = responsible_for(pid), home_of(path_of(pid)), []
-        for session, pids, _ in found.values():
+        for shell, (session, pids, _) in found.items():
+            if every[pid][1] > every[shell][1] + 2:             # it was there before the command
+                continue
             # Two sessions may run the same browser: the helper belongs to the one that started at the same time.
             same = [abs(every[p][1] - every[pid][1]) for p in pids if home and home_of(path_of(p)) == home]
             if by in pids or same:
@@ -89,7 +93,7 @@ def verdict(gb, before, ram, level, close=False):
     return "watch" if gb > ram / 4 and grew > ram / (8 if not close else 50) else None
 
 
-def check(state, look, level, ram, tell, wait=time.sleep, kill=os.kill):
+def check(state, look, level, ram, tell, wait=time.sleep, kill=os.kill, sessions=()):
     """Called once a minute with a look at all processes; looks again every few seconds while something grows fast."""
     path = Path(state)
     try:
@@ -99,13 +103,14 @@ def check(state, look, level, ram, tell, wait=time.sleep, kill=os.kill):
     until, quiet, stopped = 0, 0, []
     while True:
         every = look()
-        found = commands(every)
+        found = commands(every, sessions=sessions)
         now = {pid: size(every, pids) for pid, (_, pids, _) in found.items()}
         fast = False
         for pid, gb in now.items():
             session, pids, queued = found[pid]
-            # A command younger than the last look began with nothing.
             what = verdict(gb, last.get(pid, 0), ram, level(), close=bool(until))
+            if what == "stop" and pid not in last:              # large at first sight is not growing yet: look again
+                what = "watch"
             fast = fast or what is not None
             mine = queued or os.getpid() in pids                    # the queue watches its own jobs; and never itself
             if what == "stop" and not mine and pid not in stopped and os.environ.get("MACQ_STOP") != "off":

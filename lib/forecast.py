@@ -50,6 +50,18 @@ def usual(history, like, on="mac"):
     return None
 
 
+def is_no_xcode(command):
+    """Whether a build surely leaves Xcode alone, so that two of them may run side by side. A script may call anything."""
+    tool = re.match(rf"(?:{GO_TO})?(?:\w+=\S+\s+)*(?:npx |pnpm exec |uv run )?(?:\./)?([\w.-]+)", command)
+    return bool(tool and tool[2] in {"cargo", "go", "gradle", "gradlew", "mvn", "docker", "dotnet", "tsc", "vite", "next", "webpack", "esbuild", "rustc",
+                                     "ninja", "pytest", "jest", "vitest"}) and not re.search(r"xcode|xcrun|swift|\bios\b|macos|tauri|apple", command, re.I)
+
+
+def is_elsewhere(command):
+    """Whether a daemon that is always there does the work, such as Docker's: what the job itself took says nothing then."""
+    return bool(re.search(r"(?:^|[\s;&|/(])(?:docker|podman|nerdctl|gradlew?|ollama|bazel)\s", command))
+
+
 def needs(history, like):
     """GB to set aside for a job, from what it took before on this Mac, or None if it never ran.
 

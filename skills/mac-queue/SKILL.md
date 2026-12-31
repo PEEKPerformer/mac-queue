@@ -32,7 +32,7 @@ The queue is there so that sessions get more done at once, not less. An idle Mac
 ## How to use it
 
 1. Look at `macq queue`, then submit with a priority and a reason. The job keeps the current directory and environment.
-2. Run `macq wait ID` with `run_in_background: true` and carry on or end the turn. You are called back when the job ends. Do not poll with sleep loops.
+2. Run `macq wait ID` with `run_in_background: true` and carry on or end the turn. You are called back when the job ends. Do not poll with sleep loops. Exception: in a session without a person (`claude -p`, the Agent SDK, a refusal that says so) nothing can call you back, so wait in the foreground.
 3. Read the first line `macq wait` prints. `peak 2.1 of 4 GB` tells you what to ask for next time.
 
 | Profile | CPU | GB | Only one at a time |

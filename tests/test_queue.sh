@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room pressure updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room pressure others updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -185,7 +185,7 @@ record)
 room)
   export HEAVYQ_CPU=2 HEAVYQ_MEM=2
   first=$(sub -n first --cpu 2 --mem 1 -- "$(hold first)"); running first
-  held() { until $MACQ queue | grep -q " $1 .*PENDING.*\(budget\|busy\|lock\)"; do sleep 0.3; done; $MACQ queue | grep " $1 " }
+  held() { until $MACQ queue | grep -q " $1 .*PENDING.*\(budget\|busy\|lock\|ahead\)"; do sleep 0.3; done; $MACQ queue | grep " $1 " }
   cpu=$(sub -n cpu --cpu 2 --mem 0.5 -- echo cpu); ok "busy CPUs hold a job" "$(held cpu)" "PENDING*busy CPUs"
   soon=$(HEAVYQ_STAGGER=9999 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n soon --cpu 2 --mem 0.5 -- echo soon); ok "nothing over the budget starts right behind another" "$(held soon)" "PENDING*busy CPUs"
   $MACQ cancel $cpu $soon >/dev/null
@@ -198,7 +198,7 @@ room)
   ok "a small job does not mind busy CPUs" "$($MACQ wait $(HEAVYQ_ROOM=9 sub -n little --mem 0.2 -- echo little); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "and none waits for CPUs for ever" "$($MACQ wait $(HEAVYQ_PATIENCE=3 HEAVYQ_ROOM=0.1 sub -n starve --cpu 2 --mem 0.4 -- echo starve); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   head=$(HEAVYQ_ROOM=9 sub -n head --cpu 2 --mem 0.4 -- echo head); held head >/dev/null; cut=$(HEAVYQ_ROOM=9 sub -n cut --cpu 1 --mem 0.1 -- echo cut)
-  ok "a small job does not take the CPUs a job ahead waits for" "$(held cut)" "PENDING*kept for a job ahead"; $MACQ cancel $head >/dev/null
+  ok "a small job does not take the CPUs a job ahead waits for" "$(held cut)" "PENDING*a job ahead*it waits for"; $MACQ cancel $head >/dev/null
   ok "and goes once that job is gone" "$($MACQ wait $cut)" "COMPLETED"
   crowd=$(HEAVYQ_PATIENCE=6 HEAVYQ_ROOM=9 sub -n crowd --cpu 2 --mem 0.4 -- echo crowd); $MACQ wait $crowd >/dev/null; (HEAVYQ_ROOM=9 sub -n fresh --mem 0.1 -- sleep 20 >/dev/null); running fresh; lost=$(HEAVYQ_STAGGER=12 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n lost --cpu 2 --mem 0.4 -- echo lost); $MACQ wait $crowd $lost >/dev/null; go first; $MACQ wait $first >/dev/null
   ok "waiting for nothing is on record" "$(jq -c 'select(.wasted) | .wasted' $D/q/events-*.jsonl | head -1) $(jq -c 'select(.crowded) | .crowded' $D/q/events-*.jsonl | head -1)" ":*[1-9]*"
@@ -227,6 +227,22 @@ pressure)
   export HEAVYQ_FREE=$(( ram / 10 + 0.3 )); three=$(HEAVYQ_PATIENCE=30 sub -n toomuch --mem $big -- echo toomuch); sleep 6; ok "later if the apps cannot make that much room" "$(HEAVYQ_PATIENCE=30 short toomuch)" "PENDING*memory pressure"
   export HEAVYQ_FREE=16; HEAVYQ_ROOM=9; four=$(sub -n next --mem 0.2 -- echo next); ok "a small one does not take the turn of a large one" "$(short next)" "PENDING*memory pressure"; $MACQ cancel $three $four >/dev/null
   ok "it is stopped if the Mac gets into danger" "$(HEAVYQ_TIGHT=1 HEAVYQ_COMPRESSED=0.9 MACQ_RAM=2 $MACQ _guard --key none --mem 2 -- ${EAT/SECS/99}; echo code=$?)" "of the 2 GB it asked for, and the Mac is about to run out*the open apps left too little*code=137" ;;
+others)
+  # What differs from one person to the next: time zone, shell, Python, settings, how many jobs wait.
+  now=$(sub -n home -p sim --cpu 1 --mem 0.5 -- "$(hold home)"); running home
+  ok "a session in another time zone sees the same queue" "$(TZ=Asia/Tokyo $MACQ queue | grep ' home '; $MACQ queue | grep ' home ')" "RUNNING*RUNNING"
+  away=$(TZ=Asia/Tokyo sub -n away -p sim --cpu 1 --mem 0.5 -- echo away); sleep 2
+  ok "and waits for the lock of a job here" "$($MACQ queue | grep -e ' home ' -e ' away ')" "RUNNING*PENDING*lock sim"; go home; $MACQ wait $now $away >/dev/null
+  ok "a job may open as many files as elsewhere" "$(ulimit -n 256; $MACQ wait $(sub -n files --mem 0.2 -- 'python3 -c "f = [open(\"/dev/null\") for _ in range(900)]; print(len(f))"'))" "COMPLETED*900"
+  ok "a command for bash runs in bash" "$(SHELL=/bin/bash; export SHELL; $MACQ wait $(sub -n bash --mem 0.1 -- 'a="x y"; for i in $a; do echo "[$i]"; done'))" "*x\]*y\]"
+  mkdir -p $D/odd; print 'raise SystemExit("the wrong module")' > $D/odd/secrets.py; cp $D/odd/secrets.py $D/odd/json.py; print '#!/bin/sh\necho "pyenv: no version set" >&2; exit 127' > $D/odd/python3; chmod +x $D/odd/python3
+  ok "a project with modules and a python of its own changes nothing" "$(cd $D/odd; PATH=$D/odd:$PATH PYTHONPATH=. $MACQ queue)" "in use"
+  ok "nor does a setting with a unit" "$(HEAVYQ_MEM=8GB MACQ_NIGHT=22:30-6:30 MACQ_AWAY=soon $MACQ queue | head -1)" "/8 GB*"
+  pueue parallel -g macq 2 >/dev/null; for i in 1 2 3; do sub -n night$i --mem 0.1 --tonight -- true >/dev/null; done
+  ok "however many wait, the next one runs" "$($MACQ wait $(sub -n after --mem 0.1 -- echo after))" "COMPLETED*after"
+  ok "waiting for a job says why it waits" "$(perl -e 'alarm 3; exec @ARGV' $MACQ wait $($MACQ queue --json | jq '[.jobs[] | select(.name == "night1").id][0]') 2>&1)" "night1 waits: for tonight"
+  $MACQ cancel $($MACQ queue --json | jq -r '.jobs[] | select(.state == "PENDING").id') >/dev/null
+  ok "without the queue it says what to do" "$(PUEUE_CONFIG_PATH=$D/none.yml $MACQ queue 2>&1)" "not running. Run: macq setup" ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
   make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq
