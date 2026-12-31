@@ -6,13 +6,14 @@ of the Mac, still growing, and the Mac already tight. It never touches programs 
 import ctypes
 import json
 import os
+import re
 import signal
 import time
 from pathlib import Path
 
 import settings
 
-from programs import SHELLS, key
+from programs import RUNNERS, SHELLS, key
 
 CLOSE_S, CLOSE_FOR_S = 5, 150            # once something grows fast, look this often, for this long at most
 QUIET = 4                                # or until nothing did in this many looks
@@ -34,7 +35,10 @@ def responsible(pid):
 
 
 def home_of(path):
-    """The folder a program's bundle lies in, if it is not one that programs share."""
+    """The folder a program's bundle lies in, if it is not one that programs share. A Python of Homebrew is an app too, and every
+    script on the Mac runs in it: two of them have nothing to do with each other."""
+    if re.sub(r"[\d.]+$", "", os.path.basename(path).lower()) in RUNNERS:
+        return None
     parts = Path(path).parts
     at = next((i for i, part in enumerate(parts) if part.endswith((".app", ".xpc", ".framework"))), None)
     if at is None or path.startswith(SYSTEM) or parts[at - 1] == "Applications":       # ~/Applications holds apps of all kinds

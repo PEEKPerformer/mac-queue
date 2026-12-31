@@ -15,6 +15,7 @@ from pathlib import Path
 
 import display
 import gates
+import leftovers
 import programs
 import runaway
 from machines import ROOT, TEST
@@ -168,7 +169,12 @@ def take_sample(running, level=None, tell=None):
         _append(name, now, must_last=True)
         woke = display.tend(ROOT / "display.json", compressed_gb, int(_sysctl("hw.memsize")[0]) / 2**30, gates.away)
         if level and tell:
-            runaway.check(ROOT / "growth.json", lambda: users()[2], level, gates.ram_gb(), tell, sessions=sessions(users()[2]))
+            every = users()[2]
+            known = sessions(every)
+            runaway.check(ROOT / "growth.json", lambda: users()[2], level, gates.ram_gb(), tell, sessions=known)
+            only = os.environ.get("MACQ_LEFT_ONLY")             # tests look at their own processes, never at real ones
+            if only or not os.environ.get("MACQ_SESSION"):
+                leftovers.Book(ROOT).update([one for one in leftovers.find(every, known) if one["session"].startswith(only or "")])
         if woke:
             log("display", before=round(woke[0], 1), after=round(woke[1], 1))
         return "new day" if new_day else True

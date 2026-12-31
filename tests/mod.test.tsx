@@ -61,7 +61,7 @@ let night: { passed: number; failed: string[] } = { passed: 0, failed: [] }
 const snapshot = (jobs: unknown[], isPaused = false) => ({
   mac: 'stays on, also with the lid closed (Amphetamine)', machines: ['pc'], night,
   clusters: [{ name: 'hpc', at: '12:00', error: null, jobs: [{ id: '7', name: 'sweep', state: 'RUNNING', reason: '', left: '9:00', n: 2 }] }],
-  took: 0.2, isPaused, notes: 2, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
+  took: 0.2, isPaused, notes: 2, left: { n: 2, gb: 0.7 }, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
 
 /** The engine beneath the mod: a queue answering `jobs()`, and a record of what macq was asked. */
@@ -81,7 +81,7 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   const board = { mac: 'sleeps when the lid is closed', macState: 'sleeps', mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
   const files: { isOff: boolean; seenAt?: number; [name: string]: unknown } = { isOff: false }
   const events: any[] = []
-  const mac = { pressure: 1 }
+  const mac = { pressure: 1, left: '' }
   on('fs.exists', () => ({ value: files.isOff }))
   on('fs.read', (_: unknown, e: any) => {
     if (e.path.endsWith('plugin.json')) return { value: '{"version":"9"}' }
@@ -102,7 +102,7 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
     else if (args === '_note') notes.push(JSON.parse(e.init?.stdin ?? e.stdin))
     else if (args === '_sample') events.push({ e: 'sampled' })
     else asked.push(args)
-    const stdout = e.argv[0].endsWith('sysctl') ? `${mac.pressure}\n1\n100` : args === 'board --json' ? JSON.stringify(board) : args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
+    const stdout = e.argv[0].endsWith('sysctl') ? `${mac.pressure}\n1\n100` : args === 'board --json' ? JSON.stringify(board) : args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('left') ? mac.left : args.startsWith('log') ? 'frame 12 of 90' : ''
     return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
@@ -373,6 +373,28 @@ test('many idle Chrome tabs while memory is short: one kind reminder, for the ag
   await call({ tabId: 1 })
   await clock.advance(0)
   expect(events.filter(one => one.e === 'tabs').map(one => one.closed ?? one.stale)).toEqual([3, 3])
+})
+
+test('what a session left running is said once, in the middle of a task or as a turn starts', async ($, on) => {
+  const { clock, files, asked, told, mac } = engine(on, () => [])
+  on('tool.call', () => ({ result: {}, text: '' }))
+  await $.session.start(START)
+  const call = async () => ((await $.tool.call({ tool: 'Bash', command: 'ls' } as any)) as any).context
+  mac.left = 'vite was left running'
+  files['left.json'] = JSON.stringify([{ pid: 7, began: 1, session: 'other', ended: false }])
+  expect(await call()).toBe(undefined)
+  expect(asked.some(one => one.startsWith('left'))).toBe(false) // the business of a session that still runs
+  files['left.json'] = JSON.stringify([{ pid: 7, began: 1, session: 'me', ended: false }])
+  expect(await call()).toBe(undefined) // looked within the minute
+  await clock.advance(61_000)
+  expect(await call()).toEqual(['vite was left running'])
+  expect(asked).toContain('left --tell me')
+  await clock.advance(61_000)
+  expect(await call()).toBe(undefined)
+  files['left.json'] = JSON.stringify([{ pid: 9, began: 2, session: 'gone', ended: true }])
+  await clock.advance(61_000)
+  await $.prompt.submit({ text: 'hi' } as any)
+  expect(told.at(-1)).toBe('vite was left running')
 })
 
 test('three failures and it stands aside for ten minutes, for prompts and commands alike', async ($, on) => {

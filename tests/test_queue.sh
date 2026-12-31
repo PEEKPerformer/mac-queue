@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others install updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others install left updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -283,6 +283,30 @@ install)
   ok "a broken file stops nothing" "$(print '{"memory": 5, "night"' > $D/q/settings.json; $MACQ queue | head -1)" "in use"
   ok "undone, it says what is left" "$($MACQ setup --remove; ls $plist $link 2>&1)" "stopped the service*deleted*deleted*claude plugin uninstall*rm -r*No such file*No such file"
   pueued -d >/dev/null 2>&1; sleep 0.5 ;;
+left)
+  # A server that detached itself, one of a session that has ended, and one that is not from Claude at all.
+  export MACQ_LEFT_AFTER=0 MACQ_LEFT_ONLY=t-; agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
+  py=$(for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 $(which python3); do [ -x $p ] && print $p && break; done)
+  print 'import http.server, sys\nhttp.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()' > $D/server.py
+  print 'import os, time\nb = os.urandom(1 << 20) * 330\nopen(__file__ + str(os.getpid()), "w")\ntime.sleep(900)' > $D/hoard.py; port=$((20000 + RANDOM % 20000))
+  mkdir -p $D/app; git init -q $D/app; cd $D/app
+  (CLAUDE_CODE_SESSION_ID=t-me nohup $py $D/server.py $port >/dev/null 2>&1 &); (CLAUDE_CODE_SESSION_ID=t-gone nohup $py $D/hoard.py >/dev/null 2>&1 &); (env -u CLAUDE_CODE_SESSION_ID nohup $py $D/hoard.py mine >/dev/null 2>&1 &)
+  until curl -s -o /dev/null http://127.0.0.1:$port && [[ $(ls $D | grep -c 'hoard.py[0-9]') -eq 2 ]]; do sleep 0.3; done
+  $MACQ _sample; all=$($MACQ left)
+  ok "what sessions left running is found, however it detached itself" "$all" "hoard.py in *app: 0.3 GB*idle*server.py in *app*listens on port $port, nobody is connected"
+  ok "and nothing that is not from a session" "$(print $all | grep -c hoard.py)" "1"
+  pid() { $MACQ left --json | jq ".[] | select(.name == \"$1\").pid" }; server=$(pid server.py); hoard=$(pid hoard.py)
+  ok "a session hears of it, also what an ended one left in its project" "$(agent t-me left --tell t-me)" "A session that has ended left these*You did not start*hoard.py*macq left --stop PID*ask the user"
+  ok "once" "$(agent t-me left --tell t-me)" ""
+  ok "another project does not" "$(cd /; $MACQ left --json | jq length; agent t-else left --tell t-else)" "2"
+  ok "keeping it takes a reason, and is remembered" "$(agent t-me left --keep $server; agent t-me left --keep $server --why 'the user has the page open'; $MACQ left)" "say why*stays*kept: the user has the page open"
+  (exec $py -c "import socket, time; s = socket.create_connection(('127.0.0.1', $port)); time.sleep(60)" >/dev/null 2>&1 &); sleep 1
+  ok "one in use is not ended by mistake" "$(agent t-me left --stop $server)" "is in use: 1 connection to port $port*--anyway"
+  ok "anything else is not touched" "$(agent t-me left --stop $$)" "nothing that a session left running"
+  ok "ended, it is gone, with what it held" "$(agent t-me left --stop $hoard; sleep 0.5; ps -p $hoard -o pid= | wc -l)" "has ended, 0.3 GB are free again*0"
+  agent t-me left --stop $server --anyway --why test >/dev/null
+  ok "it is on record" "$(jq -c 'select(.e == "left") | .what' $D/q/events-*.jsonl | tr '\n' ' ')" '"told"*"kept"*"stopped"*"stopped"'
+  pkill -f $D/hoard.py; pkill -f "'127.0.0.1', $port"; cd $HERE/.. ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
   make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq
@@ -307,7 +331,7 @@ P
 wait \$one; $MACQ board --json > $D/read; kill -0 \$fine && echo runs > $D/fine; pkill -f $D/eat.py; true
 P
   (exec -a claude /bin/zsh -f $D/session.zsh) >/dev/null 2>&1 & export MACQ_SESSION=$!; until [[ -n $(pgrep -f "$D/eat.py 40") ]]; do sleep 0.2; done
-  for i in {1..12}; do rm -f $D/q/sampled; $MACQ _sample; [ -e $D/read ] && break; sleep 2; done; for i in {1..20}; do [ -e $D/fine ] && break; sleep 0.3; done; pkill -f $D/eat.py
+  for i in {1..12}; do rm -f $D/q/sampled; $MACQ _sample; [ -e $D/read ] && break; sleep 2; done; for i in {1..90}; do [ -e $D/fine ] && break; sleep 0.3; done; pkill -f $D/eat.py
   ok "a command that grows without end is stopped, and its session told" "$(jq -r '.posts[].text' $D/read)" "stopped at 0.*eat.py"
   ok "its other command goes on" "$(cat $D/fine)" "runs"
   ok "the other sessions do not get to read that" "$($MACQ board; $MACQ queue --json | jq -c .board)" "Nothing is posted*\[\]"

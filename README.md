@@ -115,6 +115,7 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq health` | Says whether everything works; exits with 1 if not |
 | `macq off`, `macq on` | Has every session stand aside at once, or join in again |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
+| `macq left` | Lists what sessions started and left running; `--stop PID` or `--keep PID --why REASON` decides about one |
 | `macq board` | Lists what is posted; `--remove N` takes a post down |
 | `macq note TEXT` | Leaves a note about the queue itself, for whoever looks after it |
 | `macq notes` | Lists the open notes; `--done N` closes one |
@@ -353,6 +354,22 @@ It stops a command only if that takes more than half of the Mac's memory, is sti
 Mac is already short. The session is told what happened. Programs you started yourself are never
 touched. `macq config runaways off` turns this off.
 
+## What sessions leave running
+
+A test server, a browser or a daemon that a command detached goes on when nobody remembers it. Once a minute
+the queue looks for programs that a Claude session started and that no session holds any more. The session
+that started them reads what they are, how much memory they take, since when, and whether anybody is
+connected to them. If that session has ended, the next one in the same project hears of it. It is said once,
+and only if it is worth a word: 0.3 GB together, a CPU at work, or three programs.
+
+Then the agent decides, since only it can find out what the program was for:
+
+- `macq left` lists them all. `macq left --stop PID` ends one, unless somebody is connected to it.
+- `macq left --keep PID --why REASON` leaves it alone, and nobody is asked again.
+
+Nothing is ended by itself. Apps in your Applications folder are never listed, even if an agent opened them.
+To tell whose a program is, the queue reads one variable of its environment, the number of the session.
+
 ## Chrome tabs
 
 A long task in Chrome can leave a pile of tabs behind, more so with several agents at work. While the
@@ -402,6 +419,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `bin/macq` joins the two and watches each job's memory.
 - `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
 - `hooks/tabs.ts` keeps count of Chrome tabs.
+- `lib/leftovers.py` finds what sessions left running.
 - `lib/runaway.py` stops commands that grow without end.
 - `lib/programs.py` learns what programs take, `lib/display.py` wakes the display, and `lib/service.py`
   runs pueue.

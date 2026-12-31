@@ -3,7 +3,7 @@ from unittest import mock
 from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-import display, gates, runaway
+import display, gates, leftovers, runaway
 
 class Display(unittest.TestCase):
     """One entry a minute: (is the display asleep, GB compressed, GB compressed once it is awake)."""
@@ -65,6 +65,42 @@ class Call(unittest.TestCase):
         self.assertEqual(self.who("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"), "Google Chrome")
         self.assertEqual(self.who(""), "a program")        # it has just ended: ask again in five seconds
 
+class Left(unittest.TestCase):
+    def test_whose_it_is(self):
+        G, h = 2**30, 3600
+        every = {2: (0, 9 * h, 0, G, ["/x/claude", "--session-id", "a" * 8 + "-0000-0000-0000-000000000000"]), 3: (2, h, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, h, 0, G, ["node", "work.js"]),
+                 5: (1, 3 * h, 30, G // 2, ["node", "/w/vite"]), 6: (5, 3 * h, 0, G // 4, ["esbuild"]),               # left, with what it started
+                 7: (1, 60, 0, G, ["node", "/w/young"]), 8: (1, 5 * h, 0, G, ["/Applications/Excel.app/x"]),           # just now; an app of the person
+                 9: (1, 9 * h, 0, 0, ["python3", "/x/macq", "_guard"]), 10: (9, 9 * h, 0, G, ["node", "/w/job.js"]),     # a job of the queue
+                 11: (1, 9 * h, 0, G, ["postgres"]), 12: (1, 9 * h, 0, G, ["node", "/w/old"])}                         # nobody's; of a session long gone
+        ids = {4: "live", 5: "live", 6: "live", 7: "live", 8: "live", 10: "live", 12: "gone"}
+        path = lambda pid: "/Applications/Excel.app/Contents/MacOS/x" if pid == 8 else "/opt/bin/node"
+        with mock.patch.object(leftovers, "began", lambda pid: pid):
+            found = {one["pid"]: one for one in leftovers.find(every, session_of=lambda pid: ids.get(pid, ""), path_of=path, folder_of=lambda pid: "/w/app")}
+        self.assertEqual({pid: (one["name"], one["gb"], one["ended"]) for pid, one in found.items()}, {5: ("vite", 0.75, False), 12: ("old", 1.0, True)})
+
+    def test_who_hears_of_it(self):
+        one = lambda pid, session, gb, **more: {"pid": pid, "session": session, "ended": session == "gone", "gb": gb, "cpu": 0, "folder": "/w/app", **more}
+        hear = lambda ones, pressed=False, folder="/w/app": [[x["pid"] for x in part] for part in leftovers.for_session(ones, "me", lambda f: f == folder, pressed)]
+        self.assertEqual(hear([one(1, "me", 0.5), one(2, "gone", 0.5), one(3, "other", 0.5)]), [[1], [2]])
+        self.assertEqual(hear([one(2, "gone", 0.5)], folder="/w/site"), [[], []])                    # another project
+        self.assertEqual(hear([one(1, "me", 0.15)]), [[], []])
+        self.assertEqual(hear([one(1, "me", 0.15)], pressed=True), [[1], []])                        # memory is short: worth a word
+        self.assertEqual(hear([one(n, "me", 0.01) for n in (1, 2, 3)]), [[1, 2, 3], []])
+        self.assertEqual(hear([one(1, "me", 0.01, cpu=0.9)]), [[1], []])
+        self.assertEqual(hear([one(1, "me", 5, told="me"), one(2, "me", 5, kept="the user's")]), [[], []])
+
+    def test_reads_one_variable_of_a_real_process(self):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], env={**os.environ, "CLAUDE_CODE_SESSION_ID": "a-session", "SECRET": "x"})
+        try:
+            time.sleep(0.3)
+            self.assertIn(leftovers.session_of(child.pid), ("a-session", ""))          # "" for a Python of Apple's own
+            self.assertIsNotNone(leftovers.began(child.pid))
+        finally:
+            child.kill(), child.wait()
+        self.assertTrue(leftovers.is_dead(child.pid))
+
 GB = 2**30
 
 @mock.patch.object(runaway, "CLOSE_FOR_S", 0.2)
@@ -83,6 +119,13 @@ class Runaway(unittest.TestCase):
         every = {2: (0, 99, 0, 0, ["claude"]), 3: (2, 50, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 49, 0, 0, ["inspect"]), 5: (3, 49, 0, 0, ["a"]),
                  8: (1, 40, 0, 9 * GB, ["Figma"]), 9: (1, 5000, 0, 9 * GB, ["b"])}
         self.assertEqual(runaway.commands(every, path, lambda p: 0)[3][1], {3, 4, 5})
+
+    def test_two_scripts_of_one_python_are_strangers(self):
+        python = "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"
+        every = {2: (0, 99, 0, 0, ["claude"]), 3: (2, 50, 0, 0, ["/bin/zsh", "-c", "x"]), 4: (3, 49, 0, GB, ["Python", "eat.py"]), 9: (1, 20, 0, GB, ["Python", "my_server.py"])}
+        self.assertEqual(runaway.commands(every, lambda p: python if p in (4, 9) else "", lambda p: 0)[3][1], {3, 4})
+        self.assertIsNone(runaway.home_of(python))
+        self.assertEqual(runaway.home_of("/Users/x/Library/Caches/ms-playwright/webkit-2370/Playwright.app/Contents/MacOS/Playwright"), "/Users/x/Library/Caches/ms-playwright/webkit-2370")
 
     def test_a_session_by_another_name(self):
         every = {2: (0, 99, 0, 0, ["node", "/x/cli.js"]), 3: (2, 50, 0, 0, ["/bin/zsh", "-c", "x"])}

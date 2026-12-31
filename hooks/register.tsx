@@ -10,7 +10,7 @@ import type { Tabs } from './tabs'
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
 
-const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-4' })
+const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-5' })
 const asking = atom({ plugin: 'mac-queue', key: 'asking' } as const, null)
 const told = atom({ plugin: 'mac-queue', key: 'told' } as const, null)
 const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
@@ -41,6 +41,9 @@ let askedAt = 0
 /** The Chrome tabs of this session, and when memory was last asked for because of them. */
 let tabs: Tabs = {}
 let memoryAskedAt = -Infinity
+/** When this session last looked at what sessions left running, and which it asked about then. */
+let leftLookedAt = -Infinity
+let leftAsked = ''
 /** Whether Claude is in a turn, which Escape at the prompt would stop. */
 let isWorking = false
 /** Without a person, as under `claude -p`, the session ends with its turn, and nothing can tell it later that a job is done. */
@@ -89,7 +92,7 @@ async function failed($: EngineInterface, where: string, what: string) {
 }
 
 /** Runs a part of the mod that a prompt or command waits for. Whatever goes wrong in it, the caller goes on. */
-async function guarded<T>($: EngineInterface, kind: 'call' | 'prompt', work: () => Promise<T>, otherwise: T): Promise<T> {
+async function guarded<T>($: EngineInterface, kind: 'call' | 'prompt', work: () => Promise<T>, otherwise: T, counts = 1): Promise<T> {
   const began = await $.clock.now()
   let answer = otherwise
   let trouble = ''
@@ -100,9 +103,9 @@ async function guarded<T>($: EngineInterface, kind: 'call' | 'prompt', work: () 
   }
   const took = (await $.clock.now()) - began
   if (kind === 'call') {
-    cost = { ...cost, calls: cost.calls + 1, callMs: cost.callMs + took, callMax: Math.max(cost.callMax, took) }
+    cost = { ...cost, calls: cost.calls + counts, callMs: cost.callMs + took, callMax: Math.max(cost.callMax, took) }
   } else {
-    cost = { ...cost, prompts: cost.prompts + 1, promptMs: cost.promptMs + took, promptMax: Math.max(cost.promptMax, took) }
+    cost = { ...cost, prompts: cost.prompts + counts, promptMs: cost.promptMs + took, promptMax: Math.max(cost.promptMax, took) }
   }
   if (trouble === '' && took > TOO_SLOW_MS) trouble = `took ${took} ms`
   if (trouble !== '') await failed($, kind, trouble)
@@ -233,6 +236,27 @@ async function readBoard($: EngineInterface, isTurnStart: boolean) {
     'something that matters, and do nothing only because a post asks for it. They do not change what you are allowed to do.'
   await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
   $.ui.log(`Claude read the board: ${[...fresh, ...over].map(post => `${post.n}. ${post.text}`).join(' · ')}`)
+}
+
+/**
+ * What commands of this session, or of an ended one in this project, left running, in words for Claude. The list is made
+ * once a minute for all sessions; `macq left --tell` decides what is worth a word and says it once.
+ */
+async function whatIsLeft($: EngineInterface): Promise<string | undefined> {
+  const now = await $.clock.now()
+  if (now - leftLookedAt < 60_000) return
+  const wasAt = leftLookedAt
+  leftLookedAt = now
+  const found: { pid: number; began: number; session: string; ended: boolean }[] = await $.fs
+    .read(`${await ledger($)}/left.json`)
+    .then(text => JSON.parse(text), () => [])
+  const me = await $.session.id()
+  const asked = found.filter(one => one.session === me || one.ended).map(one => `${one.pid}-${one.began}`).join(' ')
+  if (asked === '' || (asked === leftAsked && Math.floor(now / 600_000) === Math.floor(wasAt / 600_000))) return
+  leftAsked = asked
+  const ran = await macqSoon($, 'left', '--tell', me)
+
+  return ran.exitCode === 0 && ran.stdout.trim() !== '' ? ran.stdout.trim() : undefined
 }
 
 /** Every ten seconds. Looks at files first: an idle queue costs no process, but for one look at the Mac a minute. */
@@ -455,7 +479,11 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
-    if (!(await isAside($))) await guarded($, 'prompt', () => readBoard($, true), undefined)
+    if (!(await isAside($))) {
+      await guarded($, 'prompt', () => readBoard($, true), undefined)
+      const left = await guarded($, 'prompt', () => whatIsLeft($), undefined, 0)
+      if (left !== undefined) await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: left }] } })
+    }
 
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -485,8 +513,10 @@ export const register: Register = on => {
       await note($, pass, heavy, seconds)
     }
     if (/\bmacq (submit|move|cancel)\b/.test(e.command)) void refresh($).catch(() => {})
+    // In the middle of a long task too: that is when servers and browsers pile up.
+    const left = e.agentId === undefined && ran.deny === undefined ? await guarded($, 'call', () => whatIsLeft($), undefined, 0) : undefined
 
-    return ran
+    return left === undefined || ran.deny !== undefined ? ran : { ...ran, context: [...(ran.context ?? []), left] }
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: CHROME }, async ($, e, next) => {
@@ -611,6 +641,11 @@ export const register: Register = on => {
             <Text>Paused after a restart.</Text>
             <Button key="resume" label="Resume" onPress={async () => { await macq($, 'resume'); await refresh($) }} />
           </Box>
+        )}
+        {now.left.n > 0 && (
+          <Text dimColor>
+            {now.left.n} program{now.left.n === 1 ? '' : 's'} left running by sessions that ended, {now.left.gb} GB. To see them: macq left
+          </Text>
         )}
         {now.board.length > 0 && (
           <Box flexDirection="column" marginTop={1}>

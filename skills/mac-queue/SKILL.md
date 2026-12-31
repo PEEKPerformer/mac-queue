@@ -57,6 +57,14 @@ There is no right answer in general. Weigh who needs the result and when, how fa
 
 If you say nothing, a waiting job starts by itself after some minutes, and a paused one goes on when there is room or is stopped after half an hour.
 
+## What you leave running
+
+If you detach a server, a browser or a daemon, end it when you are done, or say in your answer that it still runs. If one is forgotten, you read about it later, also about those of an ended session in your project. Then decide:
+
+- You started it only for a check: `macq left --stop PID`.
+- The user asked for it or works with it: leave it, `macq left --keep PID --why REASON`, and mention it.
+- You did not start it, or somebody is connected: leave it and tell the user what it is. Never end a program because you do not know it.
+
 ## Other machines
 
 `macq queue` and refusals name the other machines, if any are set up. `macq where [-p PROFILE] [--gpu] -- 'COMMAND'` says when each would start the job and be done. Send it with `--on`:

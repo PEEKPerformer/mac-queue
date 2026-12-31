@@ -45,6 +45,8 @@ export type Queue = {
   clusters: Cluster[]
   /** Jobs of the night shift that ended since the user last looked */
   night: { passed: number; failed: string[] }
+  /** Programs that ended sessions left running and nobody decided about */
+  left: { n: number; gb: number }
   /** What sessions posted for each other that still holds */
   board: { n: number; until: string; text: string; from: string }[]
   cpu: { used: number; of: number }

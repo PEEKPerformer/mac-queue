@@ -30,6 +30,7 @@ __doc__ = """macq: a Slurm-style job queue for this Mac.
     macq health               whether all of it works; exits with 1 if not
     macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
+    macq left [--stop PID | --keep PID --why REASON]   what sessions started and left running
     macq post TEXT --for 2h [--project]     tell the other sessions something about this Mac, or this project, for a while
     macq board [--remove N]   what sessions have posted that still holds
     macq note TEXT [--job ID] tell whoever looks after the queue what went wrong or is missing
@@ -99,6 +100,7 @@ import doctor as facts  # noqa: E402
 import events  # noqa: E402
 import forecast  # noqa: E402
 import gates  # noqa: E402
+import leftovers  # noqa: E402
 import machines  # noqa: E402
 import runaway  # noqa: E402
 import service  # noqa: E402
@@ -482,7 +484,7 @@ def show(a):
         snapshot = h.ROOT / "snapshot.json"
         keys = ("id", "name", "state", "detail", "when", "on", "tonight", "priority", "why", "sender", "moved")
         text = json.dumps({
-            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()), "took": None,
+            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()), "took": None, "left": orphaned(),
             "clusters": [{"name": m.name, "error": v["error"], "at": clock(v["at"]), "jobs": [{**g, "id": str(g["id"])} for g in v["groups"]]}
                          for m, v in cluster_views() if v],
             "night": last_night(rows), "notes": len(open_notes()),
@@ -1093,6 +1095,53 @@ def _event(_):
     events.log(d.pop("e"), **d)
 
 
+def orphaned():
+    """How much runs that ended sessions left behind and nobody decided about."""
+    found = [one for one in leftovers.Book(events.ROOT).all() if one["ended"] and not one.get("kept")]
+    return {"n": len(found), "gb": round(sum(one["gb"] for one in found), 1)}
+
+
+def left(a):
+    """What sessions left running: all of it, or for --tell what this session has to hear, once."""
+    book, by = leftovers.Book(events.ROOT), caller()
+    found = book.all()
+    if a.tell:
+        here = forecast.project(Path.cwd())[0]
+        mine, orphans = leftovers.for_session(found, a.tell, lambda folder: bool(folder) and folder != "/" and forecast.project(folder)[0] == here, heavy().pressure() >= 2)
+        if mine or orphans:
+            print(leftovers.message(mine, orphans))
+            for one in mine + orphans:
+                book.note(one, told=a.tell)
+            events.log("left", what="told", session=a.tell, mine=len(mine), orphans=len(orphans), gb=round(sum(one["gb"] for one in mine + orphans), 1))
+        return
+    if a.stop is None and a.keep is None:
+        if a.json:
+            return print(json.dumps(found))
+        for one in found:
+            whose = f"kept: {one['kept']}" if one.get("kept") else "its session has ended" if one["ended"] else f"its session still runs ({one['session'][:8]})"
+            print(f"{leftovers.describe(one)}\n       {whose}")
+        return print("\nmacq left --stop PID ends one, macq left --keep PID --why REASON leaves it alone for good." if found else
+                     "No session has left anything running, as far as the look of once a minute can tell.")
+    pid = a.stop if a.stop is not None else a.keep
+    one = next((one for one in found if one["pid"] == pid), None)
+    if not one:
+        sys.exit(f"macq: {pid} is nothing that a session left running, so macq does not touch it. macq left lists them.")
+    if not by["user"] and one["session"] != by["session"] and not one["ended"]:
+        sys.exit(f"macq: another session that still runs started {pid} {one['name']}. It decides, or the user.")
+    if not a.why and (a.keep is not None or a.anyway) and not by["user"]:
+        sys.exit("macq: say why with --why")
+    if a.keep is not None:
+        book.note(one, kept=one_line(a.why) or "the user wants it")
+        events.log("left", what="kept", name=one["name"], gb=one["gb"], by="user" if by["user"] else by["session"], why=one_line(a.why) or None)
+        return print(f"{pid} {one['name']} stays, and nobody is asked about it again")
+    ports, users = leftovers.talks(pid)
+    if users and not a.anyway:
+        sys.exit(f"macq: {one['name']} is in use: {users} connection{'s' * (users != 1)} to port {', '.join(ports[:4])}. Find out who uses it. If it may go all the same: macq left --stop {pid} --anyway --why REASON")
+    there = leftovers.stop(one)
+    events.log("left", what="stopped", name=one["name"], gb=one["gb"], by="user" if by["user"] else by["session"], why=one_line(a.why) or None)
+    print(f"{pid} {one['name']} does not end" if there else f"{pid} {one['name']} has ended, {one['gb']:.1f} GB are free again")
+
+
 def ran_away(session, gb, what):
     """Tells the session whose command was stopped, by a post only it gets to read."""
     text = (f"A command of this session was stopped at {gb:.1f} GB: its memory kept growing and the Mac was running out. The largest part was: {what}. "
@@ -1218,6 +1267,11 @@ def stats(a):
             print(f"Choices   sessions were asked {len(asked)} times: {sum(e['about'] == 'start' for e in asked)} about a job that waited for memory, "
                   f"{sum(e['about'] == 'paused' for e in asked)} about a paused one. {len(early)} started at once ({sum(code.get(e['key']) == 0 for e in early)} passed), "
                   f"{len(did) - len(early)} let go on ({sum(code.get(e['key']) == 0 for e in did if e['what'] == 'continue')} passed)")
+        behind = of("left")
+        if behind:
+            gone = [e for e in behind if e["what"] == "stopped"]
+            print(f"Left      sessions heard {sum(e['what'] == 'told' for e in behind)} times of programs left running; {len(gone)} were ended ({sum(e['gb'] for e in gone):.1f} GB), "
+                  f"{sum(e['what'] == 'kept' for e in behind)} kept")
         waits = [e.get("waited") or 0 for e in start]
         print(f"Waiting   {span(middle(waits))} typically, {span(max(waits, default=0))} at most")
         total = {}
@@ -1659,6 +1713,14 @@ def main():
         sub.add_parser(name).set_defaults(fn=switch)
     for name, fn in (("health", health), ("learned", learned), ("_check", _check), ("_event", _event), ("_sample", _sample)):
         sub.add_parser(name).set_defaults(fn=fn)
+    s = sub.add_parser("left")
+    s.add_argument("--stop", type=int, metavar="PID")
+    s.add_argument("--keep", type=int, metavar="PID")
+    s.add_argument("--anyway", action="store_true", help="also if something is connected to it")
+    s.add_argument("--why", help="the reason, in one line")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--tell", metavar="SESSION", help=argparse.SUPPRESS)
+    s.set_defaults(fn=left)
     s = sub.add_parser("doctor")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=doctor)
