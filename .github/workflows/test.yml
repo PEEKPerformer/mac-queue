@@ -28,7 +28,7 @@ jobs:
         if: runner.arch == 'ARM64'
         run: |
           mkdir out
-          parts="order limits cancel priority times board machines gates record room pressure choices others updates runaway"
+          parts="order limits cancel priority times board machines gates record room pressure choices others install updates runaway"
           echo $parts | tr ' ' '\n' | xargs -P 3 -I{} sh -c 'zsh tests/test_queue.sh {} > out/{} 2>&1; echo "exit $?" >> out/{}'
           cat out/* | grep -c '^ok'
           ! grep -A3 -E '^FAIL|^exit [1-9]' out/*

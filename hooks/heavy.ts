@@ -6,7 +6,9 @@
 // Looks at the program each part of a command line starts, so `grep whisper .`
 // and `ssh home ffmpeg` pass. Anything it cannot read, it lets through.
 
-const ALWAYS = new Set(['xcodebuild', 'whisper', 'whisperx', 'whisper-cli', 'mlx_whisper', 'blender', 'Blender', 'cellpose'])
+/** Runs nowhere: refused, it shows that the mod is on. See `macq demo`. */
+export const DEMO = 'macq-demo'
+const ALWAYS = new Set([DEMO, 'xcodebuild', 'whisper', 'whisperx', 'whisper-cli', 'mlx_whisper', 'blender', 'Blender', 'cellpose'])
 const WITH_WORD = new Set(['swift build', 'swift test', 'cargo build', 'cargo test', 'docker build', 'remotion render'])
 /** Heavy only now and then: queued only while the Mac is short on memory. */
 const SOMETIMES = new Set([

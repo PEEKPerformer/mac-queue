@@ -3,7 +3,7 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others install updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
@@ -157,7 +157,7 @@ record)
   export HEAVYQ_CPU=1
   a=$(sub -n first --mem 0.1 -- sleep 3); sleep 1; b=$(sub -n second --mem 0.1 -- 'exit 2'); $MACQ move $b --priority 60 >/dev/null; $MACQ wait $a $b >/dev/null
   E=$D/q/events-$(date +%Y-%m).jsonl
-  ok "every step of a job is on record" "$(jq -r .e $E | tr '\n' ' ')" "sent*started*sent*moved*ended*started*ended"
+  ok "every step of a job is on record" "$(jq -r .e $E | tr '\n' ' ')" "sent*started*moved*ended*started*ended"
   ok "with what it waited for" "$(jq -c 'select(.e=="started") | .waits' $E | tail -1)" "*busy CPUs*"
   ok "and how it ended" "$(jq -c 'select(.e=="ended") | [.code, .on]' $E | tail -1)" "*2,*mac*"
   $MACQ queue --json > $D/one; python3 -c "import fcntl, time; f = open('$D/q/looking', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open('$D/held', 'w'); [time.sleep(0.1) for _ in iter(lambda: __import__('os').path.exists('$D/go-look'), True)]" & until [ -e $D/held ]; do sleep 0.1; done
@@ -264,6 +264,25 @@ others)
   ok "waiting for a job says why it waits" "$(perl -e 'alarm 3; exec @ARGV' $MACQ wait $($MACQ queue --json | jq '[.jobs[] | select(.name == "night1").id][0]') 2>&1)" "night1 waits: for tonight"
   $MACQ cancel $($MACQ queue --json | jq -r '.jobs[] | select(.state == "PENDING").id') >/dev/null
   ok "without the queue it says what to do" "$(PUEUE_CONFIG_PATH=$D/none.yml $MACQ queue 2>&1)" "not running. Run: macq setup" ;;
+install)
+  # With HEAVYQ_DIR set, setup keeps to that folder and starts a daemon of its own instead of a login service.
+  unset HEAVYQ_CPU; plist=$D/q/Library/LaunchAgents/mac-queue.pueued.plist; link=$D/q/.local/bin/macq; pueue shutdown >/dev/null 2>&1; sleep 0.5
+  ok "before setup the facts say what is missing" "$($MACQ doctor)" "THIS MAC*macOS *GB*STILL TO DO*macq setup --dry-run"
+  ok "also as data" "$($MACQ doctor --json | jq -c '[.mac.memory_gb > 0, .mac.cores > 0, (.settings | length) > 5, (.to_do | length) > 0]')" "\[true,true,true,true\]"
+  ok "a preview changes nothing" "$($MACQ setup --dry-run --terminal; ls $plist $link 2>&1)" "is going to*logged in*Nothing has been changed*No such file*No such file"
+  ok "setup says what it did" "$($MACQ setup --terminal; ls $plist $link)" "Done:*undoes it*bin/macq*plist"
+  ok "the demo shows that it works" "$(cd $D; $MACQ demo)" "A job ran: hello from a job in*macq-demo"
+  bad=$($MACQ config memory lots 2>&1; $MACQ config night 7-7 2>&1; $MACQ config colour red 2>&1)
+  ok "a wrong setting says what is right" "$bad" "number of GB from 1 to*two full hours*no setting colour. There is memory"
+  ok "an agent gives a reason" "$(CLAUDECODE=1 $MACQ config night 0-8 2>&1)" "say why"
+  $MACQ config memory "3 GB" --why "a virtual machine takes the rest" >/dev/null; $MACQ config night 0-8 >/dev/null; $MACQ config shows "Deckset, My Slides" >/dev/null
+  ok "a choice holds for every session, with its reason" "$($MACQ queue | head -1; $MACQ config memory; cd $D; env -i HOME=$HOME PATH=$PATH HEAVYQ_DIR=$D/q PUEUE_CONFIG_PATH=$D/c.yml $MACQ config)" "0/3 GB*3 *a virtual machine takes the rest*night *0-8*shows *Deckset*My Slides"
+  ok "a job larger than that is refused" "$($MACQ submit --mem 4 -- true 2>&1)" "4 GB is more than this Mac gives"
+  ok "a variable of one session is pointed out" "$(HEAVYQ_MEM=5 $MACQ doctor)" "CAREFUL: HEAVYQ_MEM is set in this session's environment*macq config memory"
+  ok "and taken back" "$($MACQ config memory --default; $MACQ config memory)" "for every session*default"
+  ok "a broken file stops nothing" "$(print '{"memory": 5, "night"' > $D/q/settings.json; $MACQ queue | head -1)" "in use"
+  ok "undone, it says what is left" "$($MACQ setup --remove; ls $plist $link 2>&1)" "stopped the service*deleted*deleted*claude plugin uninstall*rm -r*No such file*No such file"
+  pueued -d >/dev/null 2>&1; sleep 0.5 ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
   make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq

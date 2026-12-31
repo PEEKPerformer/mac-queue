@@ -35,13 +35,14 @@ try:                       # reasons to hold a job that has room: see lib/gates.
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
     from gates import gate
+    from settings import get as setting
 except ImportError:
-    gate = None
+    gate, setting = None, os.environ.get
 
 
 def number(name, default):
     """A setting. 8GB counts as 8, and what is no number at all counts as not set: a typo must not stop the queue."""
-    found = re.match(r"\s*(\d+(?:\.\d+)?)", os.environ.get(name) or "")
+    found = re.match(r"\s*(\d+(?:\.\d+)?)", setting(name) or "")
     return float(found[1]) if found else default
 
 
@@ -59,7 +60,7 @@ STAGGER_S = number("HEAVYQ_STAGGER", 15)          # over the budget one job star
 CPUS = os.cpu_count() or 4
 MIN_DISK_GB = max(4, min(10, shutil.disk_usage("/").total / 1e9 / 50))      # macOS needs some for swap
 STEP = 10**15            # one point of priority, in ns: more than any job may wait
-SIM = os.environ.get("HEAVYQ_SIM", "")   # name prefix; empty leaves every simulator alone
+SIM = setting("HEAVYQ_SIM") or ""   # name prefix; empty leaves every simulator alone
 #            cpu mem  locks that only one job may hold
 PROFILES = {
     "light": (1, 1, []),

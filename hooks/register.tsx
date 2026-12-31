@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Job, Post, Queue } from '../types'
-import { findHeavy, isSkipped } from './heavy'
+import { DEMO, findHeavy, isSkipped } from './heavy'
 import type { Heavy, Learned } from './heavy'
 import { afterCall, CHROME, MANY, reminder, staleFor, tabsListed, tabsUsed } from './tabs'
 import type { Tabs } from './tabs'
@@ -345,6 +345,15 @@ async function check($: EngineInterface, command: string, isMain: boolean): Prom
   if (isMain) await readBoard($, false)
   const heavy = await findHeavy(command, () => isShortOnMemory($), await whatIsLearned($), await $.session.cwd())
   if (heavy === null || isSkipped(command)) return { heavy, pass: 'skipped' }
+  if (heavy.program === DEMO) {
+    return {
+      heavy,
+      pass: 'skipped',
+      deny:
+        'mac-queue works in this session. It refused this harmless test command, as it refuses heavy ones, and then tells you what runs on ' +
+        `the Mac and how to queue the command. ${(await look($)) === null ? 'But the queue does not answer: macq health.' : 'The queue answers too.'} Nothing else to do here.`,
+    }
+  }
   if (!heavy.isSure && (await isKnownQuick($, heavy))) return { heavy, pass: 'let through' }
   const now = await look($)
   if (now === null) {

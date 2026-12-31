@@ -11,6 +11,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import settings
+
 SETTLE_S = 12               # for the memory to be let go after waking
 KEEP_AWAKE_S = 600          # after it helped: whatever draws is probably still drawing
 RETRY_S = 3600              # after it did not
@@ -48,7 +50,7 @@ def tend(path, compressed_gb, ram_gb, is_away, do=None):
     """Called once a minute. compressed_gb() is what the kernel has compressed. Returns (GB before, GB after) if it woke the display."""
     do = do or {"asleep": asleep, "wake": wake, "keep": keep_awake, "sleep": back_to_sleep, "wait": time.sleep}
     path, now = Path(path), time.time()
-    if os.environ.get("MACQ_WAKE") == "off" or not do["asleep"]():
+    if settings.get("MACQ_WAKE") == "off" or not do["asleep"]():
         path.unlink(missing_ok=True)
         return None
     held = compressed_gb()

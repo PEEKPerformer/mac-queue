@@ -23,7 +23,10 @@ __doc__ = """macq: a Slurm-style job queue for this Mac.
     macq resume               start the queue again after a restart paused it
     macq stats [--days 7]     what the queue did, what it cost, and how the Mac fared
     macq learned              what the programs your sessions run take on this Mac, and which are held for it
-    macq setup                start pueue as a service that gives jobs their fair share of the CPUs
+    macq doctor [--json]      the facts about this Mac, what is installed, and what is still to do
+    macq setup [--dry-run | --remove] [--terminal]     start pueue as a service that gives jobs their fair share of the CPUs
+    macq demo                 show with a harmless job that it works
+    macq config [NAME [VALUE --why REASON]]            what is set for every session, and why
     macq health               whether all of it works; exits with 1 if not
     macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
@@ -92,12 +95,14 @@ if "MACQ_ROOT" in os.environ:       # inside a job on another machine, HEAVYQ_DI
 elif os.environ.get("MACQ_ON"):
     os.environ.pop("HEAVYQ_DIR", None)
 import choices  # noqa: E402
+import doctor as facts  # noqa: E402
 import events  # noqa: E402
 import forecast  # noqa: E402
 import gates  # noqa: E402
 import machines  # noqa: E402
 import runaway  # noqa: E402
 import service  # noqa: E402
+import settings  # noqa: E402
 
 GROUP = "macq"
 MAX_WAIT = 7 * 86400
@@ -945,19 +950,102 @@ def board(a):
 
 def setup(a):
     """Puts our own service in place of `brew services`. Not while jobs run: the daemon takes them down with it."""
+    if a.dry_run:
+        print("macq setup is going to:")
+        print("\n".join(f"  - {step}" for step in [*service.plan(), *([f"write {service.LINK}, so that you can type macq in a terminal"] if a.terminal else [])]))
+        return print("Nothing has been changed. macq setup --remove undoes it later.")
     r = subprocess.run(["pueue", "status", "--json"], capture_output=True, text=True, timeout=15) if shutil.which("pueue") else None
     if r and r.returncode == 0:
         busy = [t["label"] or str(t["id"]) for t in json.loads(r.stdout)["tasks"].values() if "Running" in t["status"] or "Paused" in t["status"]]
         if busy and not a.force:
             sys.exit(f"macq: jobs are running or waiting ({', '.join(busy[:6])}). Try again when they are done, or lose them with --force.")
+    if a.remove:
+        before = [e.get("before") for e in events.read("events", 3650) if e["e"] == "setup" and e.get("before")]
+        did = service.remove()
+        print("\n".join(f"- {one}" for one in did) or "There was nothing to remove.")
+        print("Left for you, since it cannot be undone:")
+        print("  claude plugin uninstall mac-queue@mac-queue && claude plugin marketplace remove mac-queue")
+        print(f"  rm -r {shlex.quote(str(events.FOLDER))} {shlex.quote(str(events.ROOT))}      # its records, settings and board")
+        if "homebrew" in before:
+            print("  brew services start pueue      # it was a service of Homebrew before")
+        print("pueue itself stays, with all jobs in it: brew uninstall pueue, if nothing else uses it.")
+        return
+    steps, before = service.plan(), service.whose()
     try:
         service.install()
+        if a.terminal:
+            service.link()
+            steps.append(f"write {service.LINK}")
     except RuntimeError as e:
         sys.exit(f"macq: {e}")
     pueue("group", "add", GROUP, "--parallel", "0", check=False)
     pueue("start", "-g", GROUP, check=False)
-    print("pueue runs as a service of mac-queue now and starts when you log in")
-    events.log("setup")
+    print("Done:\n" + "\n".join(f"  - {step}" for step in steps) + "\nmacq setup --remove undoes it. Next: macq demo")
+    if a.terminal and str(service.LINK.parent) not in os.environ["PATH"].split(":"):
+        print(f"{service.LINK.parent} is not on the PATH of this shell, so typing macq does not find it yet.")
+    events.log("setup", before=before)
+
+
+def doctor(a):
+    f = facts.facts()
+    print(json.dumps({**f, "to_do": facts.missing(f)}, indent=1) if a.json else facts.report(f))
+
+
+def now_or_none(name):
+    return next(one["value"] for one in settings.table() if one["name"] == name)
+
+
+def config(a):
+    if not a.name:
+        if a.json:
+            return print(json.dumps(list(settings.table()), indent=1))
+        for one in settings.table():
+            print(f"{one['name']:11} {one['value'] or 'none':10} {one['about']}\n{'':22} {one['from']}" + (f", {one['at']} by {one['by']}{': ' + one['why'] if one['why'] else ''}" if one["at"] else ""))
+        return print(f"\nmacq config NAME VALUE --why REASON changes one for every session, macq config NAME --default takes it back.\nKept in {settings.path()}")
+    if a.name not in settings.ALL:
+        sys.exit(f"macq: no setting {a.name}. There is {', '.join(settings.ALL)}.")
+    by = caller()
+    if a.value is None and not a.default:
+        one = next(one for one in settings.table() if one["name"] == a.name)
+        return print(f"{one['value'] or 'none'}   ({one['from']}{', ' + one['why'] if one['why'] else ''})\n{one['about']}")
+    if not a.why and not by["user"]:
+        sys.exit("macq: say why with --why, so that whoever looks at it in a year knows whether it still holds")
+    try:
+        settings.choose(a.name, None if a.default else a.value, one_line(a.why), "the user" if by["user"] else "Claude")
+    except ValueError as e:
+        sys.exit(f"macq: {a.name} {e}")
+    if a.name in ("shows", "listeners") and not a.default:
+        for app in now_or_none(a.name).split("|"):
+            if not any((Path(folder) / f"{app}.app").exists() for folder in ("/Applications", "/Applications/Setapp", "/System/Applications", Path.home() / "Applications")):
+                print(f"There is no app named {app} here. It is kept, but the name has to be the one the app has in the Applications folder.")
+    now = next(one for one in settings.table() if one["name"] == a.name)
+    events.log("config", name=a.name, value=None if a.default else now["value"], by="user" if by["user"] else by["session"], why=one_line(a.why) or None)
+    print(f"{a.name} is {now['value'] or 'none'} now, for every session. Jobs that wait already keep the old value." if now["from"] != "this session only, by " + settings.ALL[a.name][0]
+          else f"kept, but {settings.ALL[a.name][0]} in the environment of this session still wins here")
+
+
+def demo(_):
+    """Shows with a harmless job that it works, from the folder the person works in: macOS may ask whether jobs may read it."""
+    if pueue("group", check=False) is None or GROUP not in snapshot()[0]:
+        sys.exit("macq: the queue is not set up. Run: macq setup")
+    told = subprocess.run([str(HERE / "macq"), "submit", "-n", "demo", "--mem", "0.1", "--why", "shows that the queue works", "--", "ls > /dev/null && echo hello from a job in \"$PWD\""],
+                          capture_output=True, text=True)
+    found = re.search(r"job (\d+) submitted", told.stdout)
+    if not found:
+        sys.exit(f"macq: the job was not taken: {(told.stderr or told.stdout).strip()[-300:]}")
+    i = int(found[1])
+    for _ in range(40):
+        row = next(r for r in states()[3] if r["id"] == i)
+        if row["state"] not in ("PENDING", "RUNNING"):
+            break
+        time.sleep(0.5)
+    if row["state"] in ("PENDING", "RUNNING"):
+        print(f"1. The job has not ended after 20 seconds: {row['state']}, {row['detail']}. If macOS shows a window that asks for access to this folder, allow it. Then: macq wait {i}")
+    else:
+        print(f"1. {'A job ran' if row['state'] == 'COMPLETED' else 'The job FAILED'}: {tail(i, 3).strip()}")
+    seen = facts.last_seen()
+    print("2. " + (f"The mod was loaded by a session {seen['hours_ago']} h ago, version {seen['version']}." if seen else "No session has loaded the mod yet: start a new one, or type /reload-plugins.")
+          + "\n   To see it at work, run the command `macq-demo` in such a session. It has to be refused, with a message from mac-queue. If the shell says that it does not know the command, the mod is not on.")
 
 
 def switch(a):
@@ -1054,6 +1142,9 @@ def problems():
         found.append("pueue hangs: macq setup")
     if not found and not machines.TEST and not service.is_loaded():
         found.append("pueue runs as a background service, so jobs get the CPUs last, up to six times slower on a busy Mac: macq setup")
+    for name, env in settings.strays():
+        if not machines.TEST:
+            found.append(f"{env} is set in the environment of this session, which the others do not see: macq config {name} VALUE")
     bad = [f"{name}: {v.get('said', '')[-120:]}" for name, v in read_whole("versions.json").items() if not v.get("works")]
     if bad:
         found.append(f"a new version does not work here, so sessions stay on theirs. {bad[-1]}")
@@ -1568,7 +1659,21 @@ def main():
         sub.add_parser(name).set_defaults(fn=switch)
     for name, fn in (("health", health), ("learned", learned), ("_check", _check), ("_event", _event), ("_sample", _sample)):
         sub.add_parser(name).set_defaults(fn=fn)
+    s = sub.add_parser("doctor")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=doctor)
+    s = sub.add_parser("config")
+    s.add_argument("name", nargs="?")
+    s.add_argument("value", nargs="?")
+    s.add_argument("--why", help="the reason, in one line")
+    s.add_argument("--default", action="store_true", help="take the choice back")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=config)
+    sub.add_parser("demo").set_defaults(fn=demo)
     s = sub.add_parser("setup")
+    s.add_argument("--dry-run", action="store_true", help="only say what would change")
+    s.add_argument("--terminal", action="store_true", help="also make macq a command in your own terminal")
+    s.add_argument("--remove", action="store_true", help="undo it")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=setup)
     s = sub.add_parser("stats")

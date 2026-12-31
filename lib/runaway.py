@@ -10,6 +10,8 @@ import signal
 import time
 from pathlib import Path
 
+import settings
+
 from programs import SHELLS, key
 
 CLOSE_S, CLOSE_FOR_S = 5, 150            # once something grows fast, look this often, for this long at most
@@ -113,7 +115,7 @@ def check(state, look, level, ram, tell, wait=time.sleep, kill=os.kill, sessions
                 what = "watch"
             fast = fast or what is not None
             mine = queued or os.getpid() in pids                    # the queue watches its own jobs; and never itself
-            if what == "stop" and not mine and pid not in stopped and os.environ.get("MACQ_STOP") != "off":
+            if what == "stop" and not mine and pid not in stopped and settings.get("MACQ_STOP") != "off":
                 stopped.append(pid)
                 largest = max((p for p in pids if p in every), key=lambda p: every[p][3])
                 argv = every[largest][4]

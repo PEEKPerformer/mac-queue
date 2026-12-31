@@ -6,9 +6,11 @@ import subprocess
 import time
 from pathlib import Path
 
+import settings
+
 def _setting(name, pattern, default):
     """What is set, or the default for what makes no sense: a typo must not stop the queue."""
-    found = re.match(pattern, os.environ.get(name) or "")
+    found = re.match(pattern, settings.get(name) or "")
     return tuple(float(part) for part in found.groups()) if found else default
 
 
@@ -16,8 +18,8 @@ AWAY_S = 60 * _setting("MACQ_AWAY", r"\s*(\d+(?:\.\d+)?)", (5,))[0]
 NIGHT = tuple(int(hour) % 24 for hour in _setting("MACQ_NIGHT", r"\s*(\d+)(?::\d+)?\s*-\s*(\d+)", (23, 7)))
 BACKGROUND = 30                 # below this priority a job keeps out of the user's way
 CALL_H = 3                      # who holds the microphone for longer always does: a dictation tool, a recorder
-NO_CALL = "|".join(filter(None, [r"CoreSimulator|/CoreSpeech\.framework/", os.environ.get("MACQ_NOT_CALLS")]))      # these open the microphone and are no call: simulators, and Siri listening
-SHOWS = "|".join(filter(None, [r"Keynote|Microsoft PowerPoint|Figma|spot", os.environ.get("MACQ_SHOWS")]))      # apps that hold the display on while presenting
+NO_CALL = "|".join(filter(None, [r"CoreSimulator|/CoreSpeech\.framework/", settings.get("MACQ_NOT_CALLS")]))      # these open the microphone and are no call: simulators, and Siri listening
+SHOWS = "|".join(filter(None, [r"Keynote|Microsoft PowerPoint|Figma|spot", settings.get("MACQ_SHOWS")]))      # apps that hold the display on while presenting
 
 _seen = {}
 
@@ -128,9 +130,10 @@ def ram_gb():
 def for_mac(priority, tonight):
     if priority > 100:                  # the user put it first
         return None
-    if app := on_call():
+    minds = settings.get("MACQ_CALLS") != "off"
+    if minds and (app := on_call()):
         return f"until your call ends ({app} has the microphone)"
-    if presenting():
+    if minds and presenting():
         return "until you finish presenting"
     if tonight and not (night() and away()):
         return f"for tonight, after {NIGHT[0]}:00 once you are away"

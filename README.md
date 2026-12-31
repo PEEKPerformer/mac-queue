@@ -13,19 +13,41 @@ shortened.
 
 ## Install
 
-You need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.333 or later. On a Mac with an Intel chip
-Homebrew has to build pueue itself, which takes a while.
+Tell Claude:
+
+> Install https://github.com/PEEKPerformer/mac-queue for me. Follow its INSTALL.md, and fit it to this Mac.
+
+Claude looks at your Mac, tells you what is going to change, asks what it cannot find out, installs it and
+shows you that it works. [INSTALL.md](INSTALL.md) is what it follows. It is short, so read it first if you like.
+
+By hand you need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.333 or later:
 
 ```bash
-brew install pueue
+brew install pueue       # on an Intel Mac Homebrew builds it, which takes a while
 claude plugin marketplace add PEEKPerformer/mac-queue
 claude plugin install mac-queue@mac-queue
 ```
 
-Then, in a new Claude Code session, ask Claude to run `macq setup`. It starts
-[pueue](https://github.com/Nukesor/pueue) as a service. Do not use `brew services` for that: macOS
-gives background services, and all they start, the CPUs last. On a busy Mac jobs ran six times slower
-that way.
+Then ask Claude in a new session to run `macq setup` and `macq demo`. Sessions that are open already join
+in after `/reload-plugins`.
+
+### What it changes on your Mac
+
+- `macq setup` adds a login service that runs [pueue](https://github.com/Nukesor/pueue), and a group named
+  `macq` in it. It replaces a pueue service of Homebrew, because macOS gives those the CPUs last: on a busy
+  Mac jobs ran six times slower that way. `macq setup --dry-run` lists every change first.
+- Its records and settings are in `~/Library/Application Support/mac-queue` and `~/.cache/heavyq`. Nothing
+  leaves your Mac, unless you send a job to another machine.
+- In every session it refuses heavy commands and tells Claude to queue them. What you type in your own
+  terminal is never held.
+- It can stop a command outside the queue that is about to use up the memory
+  ([Runaway commands](#runaway-commands)), and wake a sleeping display
+  ([The sleeping display](#the-sleeping-display)). Both can be switched off.
+
+`macq off` switches all of it off at once. `macq setup --remove` undoes the setup and prints the lines for
+the rest.
+
+### Permissions
 
 Claude asks for permission as for any other command. To be asked less, allow what only looks, with
 `/permissions`: `Bash(macq queue:*)`, `Bash(macq wait:*)`, `Bash(macq log:*)` and `Bash(macq board:*)`.
@@ -62,11 +84,8 @@ Do not allow `Bash(macq:*)`: `macq submit` runs any command it is given, so that
 
 ## Usage
 
-Claude uses the `macq` command by itself. To use it in your own terminal, link it from a clone:
-
-```bash
-ln -s "$PWD/bin/macq" ~/.local/bin/macq
-```
+Claude uses the `macq` command by itself. `macq setup --terminal` makes it a command in your own
+terminal too.
 
 Submit two jobs, the second to start once job 0 succeeds:
 
@@ -89,7 +108,10 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq resume` | Starts the queue again after a restart paused it |
 | `macq blocks` | Lists the commands the mod refused, and the ones skipped past it |
 | `macq stats` | Sums up the last days: jobs, waiting, what the mod costs, how the Mac fared |
-| `macq setup` | Starts pueue as a service of its own, or repairs it |
+| `macq doctor` | Lists the facts about the Mac, what is installed and what is still to do |
+| `macq setup` | Starts pueue as a service of its own, or repairs it. `--dry-run` only lists the changes, `--remove` undoes them |
+| `macq demo` | Shows with a harmless job that it works |
+| `macq config` | Lists the settings and why they are so; `macq config NAME VALUE --why REASON` changes one |
 | `macq health` | Says whether everything works; exits with 1 if not |
 | `macq off`, `macq on` | Has every session stand aside at once, or join in again |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
@@ -194,13 +216,24 @@ the [`hooks/heavy.ts` file](hooks/heavy.ts).
 
 ## Configuration
 
-The budget is half the Mac's memory and all but four of its CPUs, with a minimum of two. To
-change it, set these variables in your shell profile:
+`macq config` lists the settings, what each one does and why it is as it is. A change holds for every
+session at once and survives updates:
 
-- `HEAVYQ_MEM`: memory for jobs, in GB
-- `HEAVYQ_CPU`: CPUs for jobs
-- `HEAVYQ_SIM`: a name prefix. Simulators whose names start with it are shut down after each
-  `sim` or `test` job. If you do not set it, no simulator is touched.
+```bash
+macq config night 0-8 --why "I go to bed around midnight"
+macq config shows "Deckset" --why "my talks"
+macq config night --default
+```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `memory` | half the Mac's | GB that all jobs together may book, and the most one job gets |
+| `cpus` | all but four, at least two | CPUs that all jobs together may book |
+| `night`, `away` | `23-7`, `5` | when night jobs run, and after how many minutes you count as away |
+| `calls` | `on` | hold new jobs back while you are on a call or presenting |
+| `shows`, `listeners` | none | more apps you present with, and apps whose use of the microphone is no call |
+| `runaways`, `display` | `on` | stop [runaway commands](#runaway-commands), wake [the sleeping display](#the-sleeping-display) |
+| `simulators` | none | start of the names of simulators to shut down after each job that used one |
 
 To run one blocked command anyway, put `MACQ_SKIP=1` in front of it.
 
@@ -212,7 +245,7 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 
 - While the microphone is in use, or Keynote, PowerPoint or Figma is presenting, no job starts. Running
   jobs go on. `macq queue` names the program that has the microphone. Siri and simulators do not count.
-  Set `MACQ_SHOWS` to the names of other apps you present with, separated by `|`. A program that holds
+  Name other apps you present with in `macq config shows`. A program that holds
   the microphone for more than three hours, such as a dictation tool, does not count either.
 - A job with a priority under 30 starts only after you have left the keyboard for five minutes or
   locked the screen.
@@ -224,7 +257,7 @@ The Mac has to stay on for that. The pane says whether it does, also with the li
 because [Amphetamine](https://apps.apple.com/app/amphetamine/id937984704) keeps it awake, and Claude
 is told when that changes.
 
-`MACQ_AWAY` sets the minutes until you count as away, and `MACQ_NIGHT` the hours, such as `22-6`.
+`macq config away` sets the minutes until you count as away, and `macq config night` the hours, such as `22-6`.
 
 ## Other machines
 
@@ -307,7 +340,7 @@ which brings it close to a crash. All of it was freed within seconds of the disp
 
 So when memory piles up behind a sleeping display, the queue wakes it. If that frees memory, the
 display stays on for ten minutes; if not, it goes back to sleep and is left alone for an hour. Set
-`MACQ_WAKE=off` to turn this off. With the lid closed there is no display to wake.
+`macq config display off` to turn this off. With the lid closed there is no display to wake.
 
 ## Runaway commands
 
@@ -318,7 +351,7 @@ a test browser.
 
 It stops a command only if that takes more than half of the Mac's memory, is still growing, and the
 Mac is already short. The session is told what happened. Programs you started yourself are never
-touched. `MACQ_STOP=off` turns this off.
+touched. `macq config runaways off` turns this off.
 
 ## Chrome tabs
 
