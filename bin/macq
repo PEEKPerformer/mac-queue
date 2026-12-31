@@ -31,6 +31,7 @@ __doc__ = """macq: a Slurm-style job queue for this Mac.
     macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
     macq left [--stop PID | --keep PID --why REASON]   what sessions started and left running
+    macq network [--metered | --unmetered]   whether the connection has a data plan, and how much of it is used
     macq post TEXT --for 2h [--project]     tell the other sessions something about this Mac, or this project, for a while
     macq board [--remove N]   what sessions have posted that still holds
     macq note TEXT [--job ID] tell whoever looks after the queue what went wrong or is missing
@@ -102,6 +103,7 @@ import forecast  # noqa: E402
 import gates  # noqa: E402
 import leftovers  # noqa: E402
 import machines  # noqa: E402
+import network  # noqa: E402
 import runaway  # noqa: E402
 import service  # noqa: E402
 import settings  # noqa: E402
@@ -262,7 +264,7 @@ def submit(a):
             count, size = machines.pack(a.send, Path.cwd(), bundle)
         except ValueError as e:
             sys.exit(f"macq: {e}")
-        print(f"packed {count} file{'s' * (count != 1)}, {size / 2**20:.1f} MB")
+        print(f"packed {count} file{'s' * (count != 1)}, {size / 2**20:.1f} MB" + (", to be sent over a metered connection" if network.state()["short"] else ""))
     limit = a.time or (2 * 3600 if on and on.slurm else 12 * 3600)
     like = forecast.likes(command, name, Path.cwd())
     learned = None if on or "sim" in locks or forecast.is_elsewhere(command) else forecast.needs(history(), like)         # a simulator's memory is not the job's own
@@ -484,7 +486,7 @@ def show(a):
         snapshot = h.ROOT / "snapshot.json"
         keys = ("id", "name", "state", "detail", "when", "on", "tonight", "priority", "why", "sender", "moved")
         text = json.dumps({
-            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()), "took": None, "left": orphaned(),
+            "isPaused": paused, "mac": gates.stays_on()[0], "machines": list(machines.every()), "took": None, "left": orphaned(), "net": network.state()["short"],
             "clusters": [{"name": m.name, "error": v["error"], "at": clock(v["at"]), "jobs": [{**g, "id": str(g["id"])} for g in v["groups"]]}
                          for m, v in cluster_views() if v],
             "night": last_night(rows), "notes": len(open_notes()),
@@ -503,7 +505,7 @@ def show(a):
           f"   Mac: {h.free_gb():.1f} GB free, pressure {word}, {h.compressed():.0%} compressed")
     if paused:
         print("QUEUE PAUSED (pueue does this after a restart). To start it: macq resume")
-    print(f"This Mac {gates.stays_on()[0]}.")
+    print(f"This Mac {gates.stays_on()[0]}." + (f"\n{network.state()['short']}." if network.state()["short"] else ""))
     for p in for_here(board_now()):
         print(f"BOARD {shown_post(p)}")
     if shown:
@@ -942,11 +944,12 @@ def board(a):
             sys.exit("macq: the user posted this. Ask them before you take it down.")
         write_down("board.jsonl", {"remove": a.remove, "at": time.time(), "by": caller()})
         return print(f"post {a.remove} taken down; the sessions that read it are told")
+    net = network.state()
     if a.json:
         slim = lambda posts: [{"n": p["n"], "at": clock(p["at"]), "until": clock(p["until"]), "text": p["text"], "by": p["by"],
                                "isProject": bool(p["project"])} for p in posts]
-        return print(json.dumps({"mac": gates.stays_on()[0], "macState": gates.stays_on()[1], "posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
-    print(f"This Mac {gates.stays_on()[0]}.")
+        return print(json.dumps({"mac": gates.stays_on()[0], "macState": gates.stays_on()[1], "net": net["text"], "netState": net["word"], "posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
+    print(f"This Mac {gates.stays_on()[0]}." + (f"\n{net['short']}." if net["short"] else ""))
     print("\n".join(map(shown_post, for_here(board_now()))) or "Nothing is posted.")
 
 
@@ -995,6 +998,22 @@ def doctor(a):
 
 def now_or_none(name):
     return next(one["value"] for one in settings.table() if one["name"] == name)
+
+
+def net(a):
+    """The connection, what it has used, and a word on networks that macOS does not know to be metered."""
+    if a.metered or a.unmetered or a.forget:
+        try:
+            network.mark(None if a.forget else a.metered, one_line(a.why))
+        except RuntimeError as e:
+            sys.exit(f"macq: {e}")
+        network.count()
+        events.log("network", metered=None if a.forget else a.metered, by="user" if caller()["user"] else caller()["session"], why=one_line(a.why) or None)
+        print("Remembered for this network. The sessions hear of it with their next command.")
+    now = network.state()
+    print(f"{now['short']}." if now["short"] else "This connection counts as unlimited. If it has a data plan all the same: macq network --metered")
+    if now["short"] and not network.plan()[0]:
+        print("How large the plan is: macq config data GB, or macq config data \"GB from DAY\" if its month does not start on the 1st")
 
 
 def config(a):
@@ -1721,6 +1740,12 @@ def main():
     s.add_argument("--json", action="store_true")
     s.add_argument("--tell", metavar="SESSION", help=argparse.SUPPRESS)
     s.set_defaults(fn=left)
+    s = sub.add_parser("network")
+    s.add_argument("--metered", action="store_true", help="the network the Mac is on now has a data plan; remembered")
+    s.add_argument("--unmetered", action="store_true", help="it has none, whatever macOS says")
+    s.add_argument("--forget", action="store_true", help="go by macOS again")
+    s.add_argument("--why", help="what kind of network it is, in some words")
+    s.set_defaults(fn=net)
     s = sub.add_parser("doctor")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=doctor)

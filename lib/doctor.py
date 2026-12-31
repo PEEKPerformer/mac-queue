@@ -11,6 +11,7 @@ from pathlib import Path
 import events
 import gates
 import machines
+import network
 import service
 import settings
 
@@ -38,7 +39,7 @@ def the_mac():
     disk = shutil.disk_usage(HOME)
     return {"macos": platform.mac_ver()[0], "chip": out("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"), "intel": platform.machine() == "x86_64",
             "memory_gb": round(gates.ram_gb()), "cores": os.cpu_count(), "disk_free_gb": round(disk.free / 1e9), "disk_gb": round(disk.total / 1e9),
-            "laptop": "InternalBattery" in out("/usr/bin/pmset", "-g", "batt"), "shell": os.environ.get("SHELL", "?"), "stays_on": gates.stays_on()[0]}
+            "laptop": "InternalBattery" in out("/usr/bin/pmset", "-g", "batt"), "shell": os.environ.get("SHELL", "?"), "stays_on": gates.stays_on()[0], "metered": network.state()["short"]}
 
 
 def the_load():
@@ -128,7 +129,7 @@ def report(f):
     who = {"mac-queue": "as the service of mac-queue", "homebrew": "as a service of Homebrew, which macOS gives the CPUs last", "hand": "started by hand", None: "not running"}
     lines = [
         "THIS MAC", f"  macOS {mac['macos']}, {mac['chip']}, {mac['memory_gb']} GB, {mac['cores']} cores, {mac['disk_free_gb']} of {mac['disk_gb']} GB disk free"
-        f"{', a laptop' if mac['laptop'] else ''}, shell {mac['shell']}", f"  It {mac['stays_on']}.",
+        f"{', a laptop' if mac['laptop'] else ''}, shell {mac['shell']}", f"  It {mac['stays_on']}.", f"  {mac['metered']}" if mac["metered"] else None,
         f"  Now: memory pressure {now['pressure']}, {now['free_gb']} GB free, {now['claude_sessions']} Claude processes. Largest: "
         + (", ".join(f"{name} {gb} GB" for name, gb in list(now["programs_gb"].items())[:5]) or "nothing large"),
         "  Microphone in use by " + ", ".join(f"{one['app']}{' for ' + str(one['hours']) + ' h' if one['hours'] else ''}" for one in now["microphone"]) if now["microphone"] else "",

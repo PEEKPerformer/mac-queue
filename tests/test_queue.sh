@@ -3,12 +3,12 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others install left updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others install left network updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
-export MACQ_SESSION=1 MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_CRITICAL=2 MACQ_PMSET="SleepDisabled 1"
+export MACQ_SESSION=1 MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_NET="" MACQ_CRITICAL=2 MACQ_PMSET="SleepDisabled 1"
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
@@ -163,8 +163,8 @@ record)
   $MACQ queue --json > $D/one; python3 -c "import fcntl, time; f = open('$D/q/looking', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open('$D/held', 'w'); [time.sleep(0.1) for _ in iter(lambda: __import__('os').path.exists('$D/go-look'), True)]" & until [ -e $D/held ]; do sleep 0.1; done
   ok "while one asks, the others get the last answer" "$(sub -n unseen --mem 0.1 -- true >/dev/null; $MACQ queue --json | cmp - $D/one && echo same)" "same"; go look; wait
   ok "one session looks at the Mac for all" "$($MACQ _sample; $MACQ _sample; $MACQ _sample; cat $D/q/samples-*.jsonl | wc -l)" "1"
-  ok "also on a Mac that writes 3,17" "$(rm -f $D/q/sampled; LC_ALL=de_DE.UTF-8 $MACQ _sample; tail -1 $D/q/samples-*.jsonl | jq -c '[.load > 0, (.top | length) > 0]')" '\[true,true\]'
-  ok "a look has what a crash needs" "$(jq -c '[.free>0, .disk>0, (.top|length)>0, .boot>0]' $D/q/samples-*.jsonl)" "*true,true,true,true*"
+  ok "also on a Mac that writes 3,17" "$(rm -f $D/q/sampled; LC_ALL=de_DE.UTF-8 $MACQ _sample; tail -1 $D/q/samples-*.jsonl | jq -c '[.load > 0, .claude != null]')" '\[true,true\]'
+  ok "a look has what a crash needs" "$(jq -c '[.free>0, .disk>0, .claude!=null, .boot>0]' $D/q/samples-*.jsonl)" "*true,true,true,true*"
   jq -c '.boot -= 9999 | .top={"culprit":9}' $D/q/samples-*.jsonl > $D/x; cat $D/x >> $(ls $D/q/samples-*.jsonl); touch -t 202601010000 $D/q/sampled; $MACQ _sample
   echo '{"jest": {"seen": [[2, 1, false]], "last": 9999999999, "gb": 2, "cpu": 1, "is": "heavy"}}' > $D/q/programs.json
   ok "what it learned can be read" "$($MACQ learned)" "jest*2.0*queued while memory is short"
@@ -307,6 +307,22 @@ left)
   agent t-me left --stop $server --anyway --why test >/dev/null
   ok "it is on record" "$(jq -c 'select(.e == "left") | .what' $D/q/events-*.jsonl | tr '\n' ' ')" '"told"*"kept"*"stopped"*"stopped"'
   pkill -f $D/hoard.py; pkill -f "'127.0.0.1', $port"; cd $HERE/.. ;;
+network)
+  look() { rm -f $D/q/sampled; MACQ_NET=$1 $MACQ _sample }; G=1000000000
+  ok "an ordinary network is not worth a word" "$(look 'en0|home||5'; $MACQ network; $MACQ queue; ls $D/q/net-state 2>&1)" "counts as unlimited*No such file"
+  look "en0|phone|a hotspot|$G"; export MACQ_NET="en0|phone|a hotspot|$G"
+  ok "a hotspot is" "$($MACQ queue; cat $D/q/net-state)" "Metered connection*a hotspot*metered"
+  ok "without a plan it asks for it" "$($MACQ network)" "0.0 GB used since*nobody has said*macq config data"
+  ok "the plan is checked" "$($MACQ config data plenty 2>&1; $MACQ config data '8 gb from 15' --why 'my phone')" "GB a month, such as 8*data is 8 from 15 now"
+  look "en0|phone|a hotspot|$((3 * G))"; look "en0|phone|a hotspot|$((G / 2))"
+  ok "what goes through it is counted, also when the counter starts anew" "$($MACQ network)" "2.5 of 8 GB used since * 15*to go"
+  look 'en0|home||900'; look "en0|home||$((90 * G))"; look "en0|phone|a hotspot|$((91 * G))"
+  ok "what goes through others is not" "$($MACQ network)" "2.5 of 8 GB"
+  look "en0|phone|a hotspot|$((95 * G))"
+  ok "a session hears when little is left" "$($MACQ board --json | jq -r '.netState, .net'; cat $D/q/net-state)" "metered-low*6.5 of 8 GB*Little is left*Be sparing*metered-low"
+  look "en0|phone|a hotspot|$((97 * G))"; ok "and when nothing is" "$($MACQ board --json | jq -r '.netState, .net')" "metered-over*the plan is used up"
+  export MACQ_NET="en0|cafe||0"; look "$MACQ_NET"; ok "then that it is over" "$($MACQ board --json | jq -r '.netState, .net'; cat $D/q/net-state)" "free*is over*free"
+  ok "one that macOS does not know can be named" "$($MACQ network --metered --why 'a travel router'; MACQ_NET='en0|home||0' $MACQ network; $MACQ network --forget)" "Metered connection*a travel router*counts as unlimited*counts as unlimited" ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }
   make 0.9.0; make 0.10.0; old=$D/cache/0.9.0/bin/macq

@@ -10,7 +10,7 @@ import type { Tabs } from './tabs'
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
 
-const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-5' })
+const queue = atom({ plugin: 'mac-queue', key: 'queue' } as const, null, { shape: 'queue-6' })
 const asking = atom({ plugin: 'mac-queue', key: 'asking' } as const, null)
 const told = atom({ plugin: 'mac-queue', key: 'told' } as const, null)
 const log = atom({ plugin: 'mac-queue', key: 'log' } as const, null)
@@ -183,8 +183,12 @@ async function tell($: EngineInterface, before: Queue, now: Queue) {
   }
 }
 
+/** Changes when somebody posts, and when the Mac goes on or off a metered connection. */
 async function boardChangedAt($: EngineInterface) {
-  return $.fs.stat(`${await home($)}/board.jsonl`).then(file => file.mtimeMs, () => 0)
+  const folder = await home($)
+  const at = (name: string) => $.fs.stat(`${folder}/${name}`).then(file => file.mtimeMs, () => 0)
+
+  return (await at('board.jsonl')) + (await at('net-state'))
 }
 
 /**
@@ -200,7 +204,9 @@ async function readBoard($: EngineInterface, isTurnStart: boolean) {
   if (ran.exitCode !== 0) throw new Error(`macq board: ${ran.stderr.trim().slice(-200)}`)
   readAt = changedAt
   askedAt = now
-  const { posts, removed, mac, macState }: { posts: Post[]; removed: Post[]; mac: string; macState: string } = JSON.parse(ran.stdout)
+  const { posts, removed, mac, macState, net, netState = 'free' }: {
+    posts: Post[]; removed: Post[]; mac: string; macState: string; net?: string; netState?: string
+  } = JSON.parse(ran.stdout)
   const me = await $.session.id()
   const before = await read($, told)
   const known = before?.session === me ? before.posts : []
@@ -210,8 +216,11 @@ async function readBoard($: EngineInterface, isTurnStart: boolean) {
   const macBefore = before?.session === me ? before.mac : undefined
   // Sleeping with the lid closed is what a Mac does; worth a word only when it is otherwise, or was.
   const isMacNews = macState !== macBefore && !(macBefore === undefined && macState === 'sleeps')
+  const netBefore = before?.session === me ? before.net : undefined
+  const isNetNews = net !== undefined && netState !== netBefore && !(netBefore === undefined && netState === 'free')
+  if (isMacNews || isNetNews) await update($, told, () => ({ session: me, posts: [...known], mac: macState, net: netState }))
+  if (isNetNews) await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: net }] } })
   if (isMacNews) {
-    await update($, told, () => ({ session: me, posts: [...known], mac: macState }))
     const so = macState.startsWith('lid')
       ? 'Long jobs here go on while the user is away.'
       : 'A job here stops when the Mac sleeps, so mind that with long ones.'
@@ -221,6 +230,7 @@ async function readBoard($: EngineInterface, isTurnStart: boolean) {
   await update($, told, () => ({
     session: me,
     mac: macState,
+    net: netState,
     posts: [...known.filter(n => !over.some(post => post.n === n)), ...fresh.map(post => post.n)],
   }))
 
@@ -642,6 +652,7 @@ export const register: Register = on => {
             <Button key="resume" label="Resume" onPress={async () => { await macq($, 'resume'); await refresh($) }} />
           </Box>
         )}
+        {now.net !== '' && <Text dimColor>{now.net}</Text>}
         {now.left.n > 0 && (
           <Text dimColor>
             {now.left.n} program{now.left.n === 1 ? '' : 's'} left running by sessions that ended, {now.left.gb} GB. To see them: macq left

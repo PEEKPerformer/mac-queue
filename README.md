@@ -116,6 +116,7 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq off`, `macq on` | Has every session stand aside at once, or join in again |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
 | `macq left` | Lists what sessions started and left running; `--stop PID` or `--keep PID --why REASON` decides about one |
+| `macq network` | Says whether the connection has a data plan and how much of it is used |
 | `macq board` | Lists what is posted; `--remove N` takes a post down |
 | `macq note TEXT` | Leaves a note about the queue itself, for whoever looks after it |
 | `macq notes` | Lists the open notes; `--done N` closes one |
@@ -234,6 +235,7 @@ macq config night --default
 | `calls` | `on` | hold new jobs back while you are on a call or presenting |
 | `shows`, `listeners` | none | more apps you present with, and apps whose use of the microphone is no call |
 | `runaways`, `display` | `on` | stop [runaway commands](#runaway-commands), wake [the sleeping display](#the-sleeping-display) |
+| `data` | none | GB a month on [metered connections](#metered-connections) |
 | `simulators` | none | start of the names of simulators to shut down after each job that used one |
 
 To run one blocked command anyway, put `MACQ_SKIP=1` in front of it.
@@ -370,6 +372,22 @@ Then the agent decides, since only it can find out what the program was for:
 Nothing is ended by itself. Apps in your Applications folder are never listed, even if an agent opened them.
 To tell whose a program is, the queue reads one variable of its environment, the number of the session.
 
+## Metered connections
+
+On a phone's hotspot a session that installs packages or fetches a model can use up the month's data in an
+afternoon, and nothing tells it so. macOS marks an iPhone's hotspot and a network in Low Data Mode. While
+the Mac is on one, every session reads that data costs the user something, how much of the plan is used and
+how many days are left, and is asked to look at sizes first and to put off what can wait. It hears again
+when a fifth is left, when the plan is used up, and when the connection is over.
+
+```bash
+macq config data 8 --why "my phone's plan"      # GB a month; "8 from 15" if its month starts on the 15th
+macq network                                    # what is used so far
+macq network --metered --why "travel router"    # for a network that macOS does not know; remembered
+```
+
+Nothing is blocked. The count covers all programs on this Mac, not what the phone or other devices use.
+
 ## Chrome tabs
 
 A long task in Chrome can leave a pile of tabs behind, more so with several agents at work. While the
@@ -420,6 +438,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
 - `hooks/tabs.ts` keeps count of Chrome tabs.
 - `lib/leftovers.py` finds what sessions left running.
+- `lib/network.py` counts what goes through a metered connection.
 - `lib/runaway.py` stops commands that grow without end.
 - `lib/programs.py` learns what programs take, `lib/display.py` wakes the display, and `lib/service.py`
   runs pueue.

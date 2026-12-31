@@ -168,6 +168,11 @@ def take_sample(running, level=None, tell=None):
         new_day = not (FOLDER / name).exists()
         _append(name, now, must_last=True)
         woke = display.tend(ROOT / "display.json", compressed_gb, int(_sysctl("hw.memsize")[0]) / 2**30, gates.away)
+        try:
+            import network                      # it needs this module itself
+            network.count()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
         if level and tell:
             every = users()[2]
             known = sessions(every)

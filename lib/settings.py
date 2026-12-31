@@ -47,6 +47,13 @@ def _minutes(text):
     return found[1]
 
 
+def _data(text):
+    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:gb)?\s*(?:(?:from|on)\s*(?:day\s*)?(\d{1,2}))?\s*", text, re.I)
+    if not found or float(found[1]) <= 0 or not 1 <= int(found[2] or 1) <= 31:
+        raise ValueError('has to be GB a month, such as 8, or "8 from 15" if the month of the plan starts on the 15th')
+    return f"{float(found[1]):g}" + (f" from {int(found[2])}" if int(found[2] or 1) > 1 else "")
+
+
 def _switch(text):
     if text.strip().lower() not in ("on", "off"):
         raise ValueError("has to be on or off")
@@ -71,6 +78,7 @@ ALL = {
     "listeners": ("MACQ_NOT_CALLS", lambda: "", _names, "apps whose use of the microphone is no call, such as a dictation tool"),
     "runaways": ("MACQ_STOP", lambda: "on", _switch, "stop a command outside the queue that takes over half the memory, still grows, and the Mac is running out"),
     "display": ("MACQ_WAKE", lambda: "on", _switch, "wake a sleeping display for some seconds when macOS hoards memory for it"),
+    "data": ("MACQ_DATA", lambda: "", _data, "GB a month on metered connections, such as a phone's hotspot; the sessions hear how much is used"),
     "simulators": ("HEAVYQ_SIM", lambda: "", str.strip, "start of the names of simulators to shut down after each job that used one"),
 }
 

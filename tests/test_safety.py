@@ -3,7 +3,7 @@ from unittest import mock
 from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-import display, gates, leftovers, runaway
+import datetime, display, gates, leftovers, network, runaway
 
 class Display(unittest.TestCase):
     """One entry a minute: (is the display asleep, GB compressed, GB compressed once it is awake)."""
@@ -64,6 +64,27 @@ class Call(unittest.TestCase):
         self.assertEqual(self.who("/usr/libexec/avconferenced"), "FaceTime")
         self.assertEqual(self.who("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"), "Google Chrome")
         self.assertEqual(self.who(""), "a program")        # it has just ended: ask again in five seconds
+
+class Network(unittest.TestCase):
+    def look(self, flags, interfaces="en0 utun3"):
+        said = {"scutil": f"Network interfaces: {interfaces}\n", "ifconfig": f"en0: flags=8863<UP,RUNNING> mtu 1500\n\teflags=4100<{flags}>\n\txflags=4<WOL>\n", "ipconfig": "  Router : 172.20.10.1\n",
+                "arp": "? (172.20.10.1) at 4e:7c:5f:aa:bb:cc on en0\n", "netstat": "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nen0 1500 <Link#11> aa:bb 10 0 5000 9 0 700 0\n"}
+        with mock.patch.object(gates, "_out", lambda *cmd: said[os.path.basename(cmd[0])]), mock.patch.dict(os.environ):
+            os.environ.pop("MACQ_NET", None)
+            return network.look()
+
+    def test_what_macos_marks(self):
+        name, mark, why, count = self.look("ACCEPT_RTADV,EXPENSIVE,ARPLL")
+        self.assertEqual((name, why, count, "172" in mark), ("en0", "a hotspot", 5700, False))
+        self.assertIsNone(self.look("ACCEPT_RTADV,ARPLL")[2])
+        self.assertIsNone(self.look("EXPENSIVE", interfaces="utun3"))                    # nothing but a tunnel: offline
+
+    def test_the_month_of_the_plan(self):
+        day = datetime.date
+        self.assertEqual(network.period(1, day(2026, 12, 31)), (day(2026, 12, 1), 1))
+        self.assertEqual(network.period(15, day(2027, 1, 3)), (day(2026, 12, 15), 12))
+        self.assertEqual(network.period(31, day(2027, 2, 28)), (day(2027, 2, 28), 31))    # a month without a 31st
+        self.assertEqual(network.period(31, day(2027, 3, 30)), (day(2027, 2, 28), 1))
 
 class Left(unittest.TestCase):
     def test_whose_it_is(self):

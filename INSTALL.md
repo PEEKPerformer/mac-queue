@@ -43,6 +43,7 @@ Say this in your own words, in one message, and wait for the answer:
 | When do you usually sleep? Long jobs can run then. | `night` | 23-7 |
 | Which apps do you present or record with? | `shows` | Keynote, PowerPoint, Figma |
 | Does a dictation tool or a recorder always listen? | `listeners` | none |
+| Do you work on a phone's hotspot at times? How many GB a month, and from which day? | `data` | none |
 | Do you want to type `macq` in your own terminal? | `macq setup --terminal` | no |
 
 Leave `memory` and `cpus` alone at first. The queue learns what jobs take on this Mac, and the sessions

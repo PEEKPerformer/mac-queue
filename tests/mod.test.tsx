@@ -61,7 +61,7 @@ let night: { passed: number; failed: string[] } = { passed: 0, failed: [] }
 const snapshot = (jobs: unknown[], isPaused = false) => ({
   mac: 'stays on, also with the lid closed (Amphetamine)', machines: ['pc'], night,
   clusters: [{ name: 'hpc', at: '12:00', error: null, jobs: [{ id: '7', name: 'sweep', state: 'RUNNING', reason: '', left: '9:00', n: 2 }] }],
-  took: 0.2, isPaused, notes: 2, left: { n: 2, gb: 0.7 }, board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
+  took: 0.2, isPaused, notes: 2, left: { n: 2, gb: 0.7 }, net: '', board: [{ n: 5, until: '15:00', text: 'Xcode is updating', from: 'app' }], pressure: 'normal', freeGb: 9.6, cpu: { used: 1, of: 4 }, memory: { used: 4, of: 8 }, jobs,
 })
 
 /** The engine beneath the mod: a queue answering `jobs()`, and a record of what macq was asked. */
@@ -294,6 +294,25 @@ test('Claude hears when the Mac stays on with the lid closed, and when that ends
   Object.assign(board, { mac: 'sleeps when the lid is closed', macState: 'sleeps' })
   await say()
   expect(told[1]).toContain('A job here stops when the Mac sleeps')
+})
+
+test('Claude hears of a metered connection, also between two commands, and when it is over', async ($, on) => {
+  const { told, board, clock } = engine(on, () => [])
+  on('tool.call', () => ({ result: {}, text: '' }))
+  await $.session.start(START)
+  Object.assign(board, { net: 'is over', netState: 'free' })
+  await clock.advance(130_000)
+  await $.prompt.submit({ text: 'hi' } as any)
+  expect(told).toEqual([]) // nothing to say about an ordinary network
+  Object.assign(board, { net: '2 of 8 GB used', netState: 'metered', mtimeMs: 7 })
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
+  expect(told).toEqual(['2 of 8 GB used'])
+  Object.assign(board, { net: 'little is left', netState: 'metered-low', mtimeMs: 8 })
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
+  Object.assign(board, { net: 'is over', netState: 'free', mtimeMs: 9 })
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
+  expect(told).toEqual(['2 of 8 GB used', 'little is left', 'is over'])
 })
 
 test('the band tells how the night went until the user says OK', async ($, on) => {

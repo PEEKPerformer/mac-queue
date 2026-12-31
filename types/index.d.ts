@@ -45,6 +45,8 @@ export type Queue = {
   clusters: Cluster[]
   /** Jobs of the night shift that ended since the user last looked */
   night: { passed: number; failed: string[] }
+  /** What there is to say about a metered connection, or nothing */
+  net: string
   /** Programs that ended sessions left running and nobody decided about */
   left: { n: number; gb: number }
   /** What sessions posted for each other that still holds */
@@ -66,7 +68,7 @@ export type Post = {
 }
 
 /** The posts Claude has read in this conversation; a new session id starts over. */
-export type Told = { session: string; posts: number[]; mac?: string }
+export type Told = { session: string; posts: number[]; mac?: string; net?: string }
 
 export type Log = { id: number; text: string }
 
