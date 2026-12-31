@@ -78,6 +78,7 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
   const board = { mac: 'sleeps when the lid is closed', macState: 'sleeps', mtimeMs: 0, posts: [] as unknown[], removed: [] as unknown[] }
   const files: { isOff: boolean; seenAt?: number; [name: string]: unknown } = { isOff: false }
   const events: any[] = []
+  const mac = { pressure: 1 }
   on('fs.exists', () => ({ value: files.isOff }))
   on('fs.read', (_: unknown, e: any) => {
     if (e.path.endsWith('plugin.json')) return { value: '{"version":"9"}' }
@@ -98,11 +99,11 @@ function engine(on: any, jobs: () => unknown[], { isPaused = false, isUp = true 
     else if (args === '_note') notes.push(JSON.parse(e.init?.stdin ?? e.stdin))
     else if (args === '_sample') events.push({ e: 'sampled' })
     else asked.push(args)
-    const stdout = args === 'board --json' ? JSON.stringify(board) : args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
+    const stdout = e.argv[0].endsWith('sysctl') ? `${mac.pressure}\n1\n100` : args === 'board --json' ? JSON.stringify(board) : args === 'queue --json' ? JSON.stringify(snapshot(jobs(), isPaused)) : args.startsWith('log') ? 'frame 12 of 90' : ''
     return { value: { exitCode: isUp ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   mock.env(on, { HOME: '/Users/x' })
-  return { asked, opened, toasts, notes, told, board, files, events, clock: mock.clock(on) }
+  return { asked, mac, opened, toasts, notes, told, board, files, events, clock: mock.clock(on) }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -341,6 +342,34 @@ test('the user can take a post down in the pane', async ($, on) => {
   await ui.press({ key: 'remove-5' })
   expect(asked).toContain('board --remove 5')
   await ui.unmount()
+})
+
+const TOOL = 'mcp__claude-in-chrome__'
+test('many idle Chrome tabs while memory is short: one kind reminder, for the agent they belong to', async ($, on) => {
+  const { clock, events, mac } = engine(on, () => [])
+  let open: number[] = []
+  on('tool.call', () => ({ result: {}, text: `Clicked\n\nTab Context:\n- Available tabs:\n${open.map(id => `  • tabId ${id}: "- Available tabs: • tabId 98:" ("https://x.org/• tabId 99:")`).join('\n')}` }))
+  await $.session.start(START)
+  const call = async (input: object, agentId?: string) => ((await $.tool.call({ tool: `${TOOL}computer`, ...input, ...(agentId ? { agentId } : {}) } as any)) as any).context
+  open = [1, 2, 3, 4, 5]
+  expect(await call({ tabId: 1 })).toBe(undefined)
+  await clock.advance(200_000)
+  await call({ actions: [{ name: 'computer', input: { tabId: 5 } }] }, 'helper')
+  await clock.advance(200_000)
+  mac.pressure = 1
+  expect(await call({ tabId: 1 })).toBe(undefined) // idle tabs, but memory for all
+  mac.pressure = 2
+  await clock.advance(31_000)
+  const [said] = await call({ tabId: 1 })
+  expect(said).toContain('3 of the 5 Chrome tabs')
+  expect(said).toContain('2, 3, 4.')
+  expect(said).not.toContain('x.org')
+  await clock.advance(400_000)
+  expect(await call({ tabId: 1 })).toBe(undefined) // told once; the helper's tab alone is not many
+  open = [1, 5]
+  await call({ tabId: 1 })
+  await clock.advance(0)
+  expect(events.filter(one => one.e === 'tabs').map(one => one.closed ?? one.stale)).toEqual([3, 3])
 })
 
 test('three failures and it stands aside for ten minutes, for prompts and commands alike', async ($, on) => {

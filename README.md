@@ -295,6 +295,14 @@ It stops a command only if that takes more than half of the Mac's memory, is sti
 Mac is already short. The session is told what happened. Programs you started yourself are never
 touched. `MACQ_STOP=off` turns this off.
 
+## Chrome tabs
+
+A long task in Chrome can leave a pile of tabs behind, more so with several agents at work. While the
+Mac is short on memory, and three or more tabs of a session's own group have not been used for five
+minutes, the agent that used them reads a friendly reminder to close those it is done with. It reads
+it once for each tab, in the middle of the task, and decides itself. The mod closes no tab, keeps only
+the numbers Chrome gives them, and cannot see the tabs outside that group.
+
 ## Updates
 
 An open session goes on with the version it started with, but passes its calls to the newest one you
@@ -335,6 +343,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `bin/heavy` decides when a job may start. It keeps a ledger in `~/.cache/heavyq`.
 - `bin/macq` joins the two and watches each job's memory.
 - `lib/gates.py` knows when to hold off, and `lib/machines.py` reaches the other machines.
+- `hooks/tabs.ts` keeps count of Chrome tabs.
 - `lib/runaway.py` stops commands that grow without end.
 - `lib/programs.py` learns what programs take, `lib/display.py` wakes the display, and `lib/service.py`
   runs pueue.

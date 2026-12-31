@@ -4,6 +4,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Job, Post, Queue } from '../types'
 import { findHeavy, isSkipped } from './heavy'
 import type { Heavy, Learned } from './heavy'
+import { afterCall, CHROME, MANY, reminder, staleFor, tabsListed, tabsUsed } from './tabs'
+import type { Tabs } from './tabs'
 
 const PANE = 'mac-queue'
 const EVERY_MS = 10_000
@@ -36,6 +38,9 @@ let readAt = 0
 let drawnAt = 0
 /** When this session last asked whether the Mac stays on. */
 let askedAt = 0
+/** The Chrome tabs of this session, and when memory was last asked for because of them. */
+let tabs: Tabs = {}
+let memoryAskedAt = -Infinity
 /** Whether Claude is in a turn, which Escape at the prompt would stop. */
 let isWorking = false
 /** Whether this session has said that the queue is down, so it says it once. */
@@ -364,6 +369,25 @@ async function check($: EngineInterface, command: string, isMain: boolean): Prom
   }
 }
 
+/** Keeps count of the Chrome tabs. Returns a reminder when many lie idle while the Mac is short on memory, once for each tab. */
+async function countTabs($: EngineInterface, call: unknown, by: string, text: string): Promise<string | undefined> {
+  const now = await $.clock.now()
+  const before = tabs
+  tabs = afterCall(before, now, by, tabsUsed(call), tabsListed(text))
+  const closed = Object.keys(before).filter(id => before[id]!.isTold && tabs[id] === undefined).length
+  if (closed > 0) void record($, { e: 'tabs', closed, session: await $.session.id() })
+
+  const stale = staleFor(tabs, now, by)
+  if (stale.filter(id => !tabs[id]!.isTold).length < MANY || now - memoryAskedAt < 30_000) return
+  memoryAskedAt = now
+  if (!(await isShortOnMemory($))) return
+  const open = Object.keys(tabs).length
+  for (const id of stale) tabs[id] = { ...tabs[id]!, isTold: true }
+  void record($, { e: 'tabs', open, stale: stale.length, session: await $.session.id() })
+
+  return reminder(stale, open)
+}
+
 async function version($: EngineInterface): Promise<string | undefined> {
   return $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`).then(text => JSON.parse(text).version, () => undefined)
 }
@@ -448,6 +472,14 @@ export const register: Register = on => {
     if (/\bmacq (submit|move|cancel)\b/.test(e.command)) void refresh($).catch(() => {})
 
     return ran
+  }).catch(($, e, next) => next(e))
+
+  on('tool.call', { tool: CHROME }, async ($, e, next) => {
+    const ran = await next(e)
+    if (ran.deny !== undefined || (await isAside($))) return ran
+    const said = await guarded($, 'call', () => countTabs($, e, e.agentId ?? 'main', ran.text ?? ''), undefined)
+
+    return said === undefined ? ran : { ...ran, context: [...(ran.context ?? []), said] }
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
