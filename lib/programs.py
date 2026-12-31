@@ -3,17 +3,21 @@
 No list of heavy programs fits everybody, so the one in hooks/heavy.ts is only where a new Mac starts. A look a minute
 weighs programs by the time they spend, which is what they cost: one that is over in two seconds is hardly ever seen.
 """
+import ctypes
 import json
 import os
 import re
 from pathlib import Path
 
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
 LAST = 12                       # looks that count: a project grows, a program is updated
 ENOUGH = 3                      # looks before a program is judged
 SERVER_S = 1800                 # what runs this long and mostly idles is a server or a watcher: it never ends, so it cannot be queued
 SHELLS = {"sh", "bash", "zsh", "dash", "fish"}
 RUNNERS = {"python", "node", "ruby", "perl", "java", "deno", "bun", *SHELLS}
 WRAPPERS = {"nohup", "time", "nice", "env", "caffeinate", "npx", "uvx", "bunx", "uv", "sudo", "timeout", "gtimeout", "taskpolicy", "login", "xargs"}
+VALUED = {"-W", "-X", "-r", "--require", "--import", "--loader"}          # flags of the runners that take the next word
+SCRIPT = re.compile(r"\.(py|sh|zsh|bash|[cm]?[jt]sx?|rb|pl|command)$")
 SERVES = {"dev", "serve", "server", "start", "watch", "preview", "mcp", "lsp"}
 
 
@@ -35,15 +39,29 @@ def key(argv):
         if rest[:1] == ["-m"]:
             name, rest = (rest[1] if len(rest) > 1 else ""), rest[2:]
         else:
-            at = next((i for i, a in enumerate(rest) if not a.startswith("-")), None)
+            at = next((i for i, a in enumerate(rest) if not a.startswith("-") and (i == 0 or rest[i - 1] not in VALUED)), None)
             if at is None:
                 return "" if name in SHELLS else None
             name, rest = os.path.basename(rest[at]), rest[at + 1:]
     return f"{name} {rest[0]}" if rest and re.fullmatch(r"[a-z][a-z-]*", rest[0]) else name or None
 
 
-def look(processes):
-    """{key: (GB, CPUs, runs for long)} of what the sessions run right now. processes: {pid: (ppid, age, cpu, bytes, argv)}"""
+def is_own(name):
+    """Whether a project gave this name: `x.sh` or `npm run build` is something else in the next one, `jest` is not."""
+    return bool(SCRIPT.search(name.split()[0])) or name.startswith(("npm run ", "make ", "just ", "rake "))
+
+
+def cwd(pid):
+    """The folder a process works in, "" if macOS does not tell."""
+    buf = ctypes.create_string_buffer(2352)                      # struct proc_vnodepathinfo, its first path at 152
+    return buf.raw[152:1176].split(b"\0")[0].decode(errors="replace") if _libproc.proc_pidinfo(int(pid), 9, ctypes.c_uint64(0), buf, 2352) > 152 else ""
+
+
+def look(processes, folder_of=cwd):
+    """{key: (GB, CPUs, runs for long)} of what the sessions run right now. processes: {pid: (ppid, age, cpu, bytes, argv)}
+
+    Each program is kept for the folder it ran in, as `folder: name`, and one that is the same everywhere also by its name.
+    """
     kids, found = {}, {}
     for pid, (ppid, *_) in processes.items():
         kids.setdefault(ppid, []).append(pid)
@@ -63,8 +81,10 @@ def look(processes):
                 walk(kid)
         elif name and name.split()[0] not in ("claude", "macq", "heavy"):
             gb, cpu = whole(pid)
-            before = found.get(name, (0, 0, False))
-            found[name] = (max(before[0], gb), max(before[1], cpu), before[2] or age > SERVER_S)
+            folder = os.path.basename(folder_of(pid))
+            for one in ([f"{folder}: {name}"] if folder else []) + ([] if is_own(name) else [name]):
+                before = found.get(one, (0, 0, False))
+                found[one] = (max(before[0], gb), max(before[1], cpu), before[2] or age > SERVER_S)
 
     for pid, (_, _, _, _, argv) in processes.items():
         if argv and (os.path.basename(argv[0]) == "claude" or "_guard" in argv[:4]):        # run by a session, or queued by one
@@ -108,7 +128,7 @@ def learn(path, found, now, ram_gb, cpus, is_crowded=False):
         one["seen"] = [*one["seen"], [round(gb, 2), None if is_crowded else round(cpu, 1), server]][-LAST:]
         one.update(last=round(now), gb=high([look[0] for look in one["seen"]]), cpu=high([look[1] for look in one["seen"] if look[1] is not None]))
         one["is"] = judge(name, one, ram_gb, cpus)
-    known = {name: one for name, one in known.items() if now - one["last"] < 90 * 86400}
+    known = {name: one for name, one in known.items() if now - one["last"] < 90 * 86400 and (": " in name or not is_own(name))}
     tmp = Path(path).with_suffix(f".{os.getpid()}")
     tmp.write_text(json.dumps(known))
     tmp.replace(path)

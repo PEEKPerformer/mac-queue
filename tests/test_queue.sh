@@ -132,6 +132,10 @@ import sys, time; sys.dont_write_bytecode = True; sys.path.insert(0, '$HERE/../l
 for name, key in (('pc', 'aaaaaaaa'), ('hpc', 'bbbbbbbb')):
     m = machines.every()[name]; print(*[(m.start(key, 'echo ran >> $D/ran-' + name), time.sleep(1.5))[0] for _ in range(2)])
 "; cat $D/ran-pc $D/ran-hpc | wc -l)" "aaaaaaaa aaaaaaaa*10[0-9] 10[0-9]*2"
+  ok "one that has not begun yet is not lost" "$(mkdir -p $D/home/pc/cccccccc; python3 -c "
+import sys; sys.dont_write_bytecode = True; sys.path.insert(0, '$HERE/../lib'); import machines, os
+pc = machines.every()['pc']; look = lambda: pc.look('cccccccc', 'cccccccc', 0)[0]
+print(look()); os.utime('$D/home/pc/cccccccc', (1, 1)); print(look())")" "starting*lost"
   ok "an unknown machine is refused" "$($MACQ submit --on mars -- true 2>&1)" "no machine mars. There is pc, hpc"
   $MACQ cancel $busy > /dev/null; cd $HERE/.. ;;
 gates)
@@ -159,6 +163,7 @@ record)
   $MACQ queue --json > $D/one; python3 -c "import fcntl, time; f = open('$D/q/looking', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open('$D/held', 'w'); [time.sleep(0.1) for _ in iter(lambda: __import__('os').path.exists('$D/go-look'), True)]" & until [ -e $D/held ]; do sleep 0.1; done
   ok "while one asks, the others get the last answer" "$(sub -n unseen --mem 0.1 -- true >/dev/null; $MACQ queue --json | cmp - $D/one && echo same)" "same"; go look; wait
   ok "one session looks at the Mac for all" "$($MACQ _sample; $MACQ _sample; $MACQ _sample; cat $D/q/samples-*.jsonl | wc -l)" "1"
+  ok "also on a Mac that writes 3,17" "$(rm -f $D/q/sampled; LC_ALL=de_DE.UTF-8 $MACQ _sample; tail -1 $D/q/samples-*.jsonl | jq -c '[.load > 0, (.top | length) > 0]')" '\[true,true\]'
   ok "a look has what a crash needs" "$(jq -c '[.free>0, .disk>0, (.top|length)>0, .boot>0]' $D/q/samples-*.jsonl)" "*true,true,true,true*"
   jq -c '.boot -= 9999 | .top={"culprit":9}' $D/q/samples-*.jsonl > $D/x; cat $D/x >> $(ls $D/q/samples-*.jsonl); touch -t 202601010000 $D/q/sampled; $MACQ _sample
   echo '{"jest": {"seen": [[2, 1, false]], "last": 9999999999, "gb": 2, "cpu": 1, "is": "heavy"}}' > $D/q/programs.json
@@ -213,13 +218,13 @@ pressure)
   ok "one at a time" "$(short two)" "PENDING*memory pressure"; go one; ok "then the next" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
   full=$(HEAVYQ_ROOM=0.5 sub -n full --mem 0.2 -- echo full); ok "not without the memory for it" "$(HEAVYQ_ROOM=0.5 short full)" "PENDING*memory pressure"
   worst=$(HEAVYQ_PRESSURE=4 sub -n worst --mem 0.1 -- echo worst); ok "nor when the Mac is about to run out" "$(HEAVYQ_PRESSURE=4 short worst)" "PENDING*memory pressure"
-  ok "it says when it starts all the same" "$(HEAVYQ_ROOM=99 $MACQ queue | grep ' large ')" "memory pressure*starts all the same in 5 min if nothing else runs"
+  ok "it says when it starts all the same" "$(HEAVYQ_ROOM=99 $MACQ queue | grep ' large ')" "memory pressure*starts all the same in 1 min if nothing else runs"
   $MACQ cancel $large $full $worst >/dev/null; ram=$(( $(sysctl -n hw.memsize) / 2.0**30 )) big=$(( $(sysctl -n hw.memsize) / 2.0**34 + 0.2 )); export HEAVYQ_PATIENCE=2 HEAVYQ_ROOM=0.1
   ok "after a while a large one starts all the same" "$($MACQ wait $(sub -n leans --mem $big -- 'echo ran${HEAVYQ_TIGHT}'))" "COMPLETED*ran"
   ok "and that is on record" "$(jq -c 'select(.e=="started") | .tight' $D/q/events-*.jsonl | tail -1)" "true"
   one=$(sub -n alone --mem 0.2 -- "$(hold alone)"); running alone; two=$(sub -n second --mem $big -- echo second); sleep 3; ok "but only alone" "$(short second)" "PENDING*memory pressure"
   go alone; ok "then it is its turn" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
-  export HEAVYQ_FREE=$(( ram / 10 + 0.3 )); three=$(sub -n toomuch --mem $big -- echo toomuch); sleep 3; ok "not if the apps cannot make that much room" "$(short toomuch)" "PENDING*memory pressure"
+  export HEAVYQ_FREE=$(( ram / 10 + 0.3 )); three=$(HEAVYQ_PATIENCE=30 sub -n toomuch --mem $big -- echo toomuch); sleep 6; ok "later if the apps cannot make that much room" "$(HEAVYQ_PATIENCE=30 short toomuch)" "PENDING*memory pressure"
   export HEAVYQ_FREE=16; HEAVYQ_ROOM=9; four=$(sub -n next --mem 0.2 -- echo next); ok "a small one does not take the turn of a large one" "$(short next)" "PENDING*memory pressure"; $MACQ cancel $three $four >/dev/null
   ok "it is stopped if the Mac gets into danger" "$(HEAVYQ_TIGHT=1 HEAVYQ_COMPRESSED=0.9 MACQ_RAM=2 $MACQ _guard --key none --mem 2 -- ${EAT/SECS/99}; echo code=$?)" "of the 2 GB it asked for, and the Mac is about to run out*the open apps left too little*code=137" ;;
 updates)

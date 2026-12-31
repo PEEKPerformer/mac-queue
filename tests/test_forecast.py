@@ -46,9 +46,13 @@ class Forecast(unittest.TestCase):
         self.assertEqual(f.starts([job(1, mem=5, locks=["sim"], left=10)], sims + [wait(9, 5, mem=3)], 4, 8), {2: 10, 3: 20, 9: 0})
         self.assertEqual(f.starts([job(1, mem=2, locks=["sim"], left=10)], [sims[0], wait(9, 5, mem=4)], 4, 8), {2: 10, 9: 20})   # 3 GB more are kept
     def test_needs(self):
-        runs = [{"like": ["a"], "ran": 1, "peak": p} for p in (9, 1, 1, 2, 1, 1)]
-        self.assertEqual(f.needs(runs, ["a"]), 2.9)
-        self.assertEqual(f.needs(runs[1:2], ["a"]), 2.5)
+        run = lambda mark, peak: {"like": [mark], "ran": 1, "peak": peak}
+        self.assertEqual(f.needs([run("a", 1)], ["a"]), 2.1)               # nothing learned yet: twice as much
+        steady = [run(mark, 1) for mark in "abcdefgh" for _ in range(6)]
+        self.assertEqual(f.needs(steady, ["a"]), 1.2)                       # jobs here are all alike: hardly any more
+        wild = [run(mark, 1 + 2 * (n % 3 == 2)) for mark in "abcdefgh" for n in range(4)]
+        self.assertGreater(f.needs(wild, ["a"]), 8)                          # they are not
+        self.assertEqual(f.needs(steady + [run("a", 9)] + [run("a", 2)] * 5, ["a"]), 2.2)     # old runs do not count
         self.assertIsNone(f.needs([{"like": ["a"], "ran": 1, "peak": 4, "on": "pc"}, {"like": ["a"], "ran": 1}], ["a"]))
     def test_roughly(self):
         self.assertEqual([f.roughly(s) for s in (2, 23, 88, 91, 600, 4000)], ["5s", "25s", "90s", "2m", "10m", "1h05m"])

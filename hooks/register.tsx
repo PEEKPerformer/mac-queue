@@ -341,7 +341,7 @@ async function isKnownQuick($: EngineInterface, heavy: Heavy): Promise<boolean> 
 /** What a command has to wait for: the board, and whether it is heavy. */
 async function check($: EngineInterface, command: string, isMain: boolean): Promise<Verdict> {
   if (isMain) await readBoard($, false)
-  const heavy = await findHeavy(command, () => isShortOnMemory($), await whatIsLearned($))
+  const heavy = await findHeavy(command, () => isShortOnMemory($), await whatIsLearned($), await $.session.cwd())
   if (heavy === null || isSkipped(command)) return { heavy, pass: 'skipped' }
   if (!heavy.isSure && (await isKnownQuick($, heavy))) return { heavy, pass: 'let through' }
   const now = await look($)

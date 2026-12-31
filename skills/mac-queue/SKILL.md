@@ -61,7 +61,7 @@ macq submit -n masks --on NAME --gpu --cpu 4 --mem 8 --send images --send run.py
 
 ## When jobs hold off
 
-A job can wait although there is room; `macq queue` says why. Nothing starts on the Mac while the user is on a call or presenting. A job with a priority under 30 starts only while they are away from the keyboard, so give 30 or more to anything they expect while they work. "memory pressure" means that the open apps fill the memory: then small jobs (up to 1 GB on a 16 GB Mac) start one at a time, and a larger one after five minutes, alone. If you opened browser tabs or simulators you no longer need, close them: that is often the memory it waits for. Do not state less than it takes: it would be stopped.
+A job can wait although there is room; `macq queue` says why. Nothing starts on the Mac while the user is on a call or presenting. A job with a priority under 30 starts only while they are away from the keyboard, so give 30 or more to anything they expect while they work. "memory pressure" means that the open apps fill the memory: then small jobs (up to 1 GB on a 16 GB Mac) start one at a time, and a larger one alone after a few minutes, the longer the more it wants. If you opened browser tabs or simulators you no longer need, close them: that is often the memory it waits for. Do not state less than it takes: it would be stopped.
 
 `--tonight` is for work nobody needs before morning: long tests, big renders, batch runs. It starts at night once the user is away, and they see in the morning what passed and what failed. Write the command so that it needs no answers, and put what matters at the end of its output.
 

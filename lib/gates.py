@@ -10,7 +10,7 @@ AWAY_S = 60 * float(os.environ.get("MACQ_AWAY", 5))
 NIGHT = tuple(int(hour) for hour in os.environ.get("MACQ_NIGHT", "23-7").split("-"))
 BACKGROUND = 30                 # below this priority a job keeps out of the user's way
 NO_CALL = r"CoreSimulator|/CoreSpeech\.framework/"      # these open the microphone and are no call: simulators, and Siri listening
-SHOWS = r"Keynote|Microsoft PowerPoint|Figma|spot"      # apps that hold the display on while presenting
+SHOWS = "|".join(filter(None, [r"Keynote|Microsoft PowerPoint|Figma|spot", os.environ.get("MACQ_SHOWS")]))      # apps that hold the display on while presenting
 
 _seen = {}
 
@@ -25,9 +25,12 @@ def _cached(name, seconds, look):
     return value
 
 
+PLAIN = {**os.environ, "LC_ALL": "en_US.UTF-8"}         # to read what macOS prints: in half of Europe a load is 3,17
+
+
 def _out(*cmd):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=PLAIN).stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 LAST = 5                   # runs that count: old ones describe an older project
+MISSES = 150               # forecasts that say how far off they usually are
 GO_TO = r"""\s*cd ("[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*"""
 VIEWERS = r"\s*(?:\|\s*(?:tail|head|tee|grep|sed|awk|cat|wc|xcbeautify|xcpretty)\b[^|&;]*|\d?>>?\s*(?:&\d|[^\s|&;]+))$"
 
@@ -50,12 +51,25 @@ def usual(history, like, on="mac"):
 
 
 def needs(history, like):
-    """GB to set aside for a job, from what it took before on this Mac. The fewer the runs, the more to spare."""
-    for mark in like:
-        peaks = [run["peak"] for run in history if mark in run["like"] and run.get("peak") and run.get("on", "mac") == "mac"][-LAST:]
-        if peaks:
-            return round(max(peaks) * 1.3 + 0.3 if len(peaks) > 2 else max(peaks) * 2 + 0.5, 1)
-    return None
+    """GB to set aside for a job, from what it took before on this Mac, or None if it never ran.
+
+    How much to spare is learned too: as much as would have been enough for 9 in 10 of the jobs that ran here twice. Where
+    every run is like the last that is little, where they vary it is a lot. Too little is no harm, _guard books what it takes.
+    """
+    last, misses = {}, []
+    for run in history:
+        if not run.get("peak") or run.get("on", "mac") != "mac":
+            continue
+        before = next((last[mark] for mark in run["like"] if mark in last), None)
+        if before:
+            misses.append(run["peak"] / max(before))
+        for mark in run["like"]:
+            last[mark] = [*last.get(mark, []), run["peak"]][-LAST:]
+    own = next((last[mark] for mark in like if mark in last), None)
+    if own is None:
+        return None
+    misses = sorted(misses[-MISSES:] + [2.0] * max(0, 8 - len(misses) // 5))        # a new Mac starts out careful
+    return round(max(own) * max(1.05, misses[int(len(misses) * 0.9)]) + 0.1, 1)
 
 
 def left(takes, elapsed):

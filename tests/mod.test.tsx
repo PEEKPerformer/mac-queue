@@ -38,14 +38,17 @@ describe('which commands are queued', () => {
 
   const is = (kind: string) => ({ gb: 3, cpu: 2, is: kind }) as any
   test('what this Mac has taught counts more than the list', async () => {
-    expect((await findHeavy('python3 -u tools/render.py --all', tight, { 'render.py': is('heavy') }))!.why).toContain('render.py takes about 3 GB and 2 CPUs on this Mac')
-    expect(await findHeavy('python3 render.py', roomy, { 'render.py': is('heavy') })).toBe(null)
-    expect(await findHeavy('./render.sh', roomy, { 'render.sh': is('huge') })).not.toBe(null)
-    expect(await findHeavy('npm run build', tight, { 'npm run build': is('heavy') })).not.toBe(null)
+    expect((await findHeavy('python3 -u tools/render.py --all', tight, { 'app: render.py': is('heavy') }, '/w/app'))!.why).toContain('render.py takes about 3 GB and 2 CPUs on this Mac')
+    expect(await findHeavy('python3 render.py', roomy, { 'app: render.py': is('heavy') }, '/w/app')).toBe(null)
+    expect(await findHeavy('python3 render.py', tight, { 'app: render.py': is('heavy'), 'render.py': is('huge') }, '/w/site')).toBe(null)
+    expect(await findHeavy('cd ~/w/app && python3 -W ignore render.py', tight, { 'app: render.py': is('heavy') }, '/w/site')).not.toBe(null)
+    expect(await findHeavy('jest', tight, { jest: is('heavy'), 'app: jest': is('light') }, '/w/app')).toBe(null)
+    expect(await findHeavy('./render.sh', roomy, { 'app: render.sh': is('huge') }, '/w/app')).not.toBe(null)
+    expect(await findHeavy('npm run build', tight, { 'app: npm run build': is('heavy') }, '/w/app')).not.toBe(null)
     expect(await findHeavy('openscad a.scad', tight, { openscad: is('light') })).toBe(null)
     expect(await findHeavy('next dev', tight, { 'next dev': is('server') })).toBe(null)
-    expect(await findHeavy('make all', tight, { 'make all': is('heavy') })).not.toBe(null)
-    expect(await findHeavy('make clean', tight, { 'make all': is('heavy') })).toBe(null)
+    expect(await findHeavy('make all', tight, { 'app: make all': is('heavy') }, '/w/app')).not.toBe(null)
+    expect(await findHeavy('make clean', tight, { 'app: make all': is('heavy') }, '/w/app')).toBe(null)
     expect(await findHeavy('swift build', roomy, { 'swift build': is('light') })).not.toBe(null)
     expect(await findHeavy('python3 -c "x"', tight, { python3: is('heavy') })).toBe(null)
   })

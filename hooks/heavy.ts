@@ -11,6 +11,9 @@ const WITH_WORD = new Set(['swift build', 'swift test', 'cargo build', 'cargo te
 /** Heavy only now and then: queued only while the Mac is short on memory. */
 const SOMETIMES = new Set([
   'ffmpeg', 'pytest', 'HandBrakeCLI', 'openscad', 'jest', 'vitest', 'tsc', 'playwright test', 'npm test',
+  'gradle', 'gradlew', 'mvn', 'bazel build', 'bazel test', 'ninja', 'go build', 'go test', 'cargo clippy', 'cargo check',
+  'dotnet build', 'dotnet test', 'flutter build', 'next build', 'vite build', 'webpack', 'docker buildx', 'docker compose',
+  'mlx_lm.generate', 'mlx_lm.lora', 'llama-cli', 'torchrun',
 ])
 const QUICK = new Set(['-version', '--version', '-list', '-showsdks', '-showBuildSettings', '-showdestinations', '--show-bin-path', '-h', '-help', '--help'])
 const WRAPPERS = new Set(['nohup', 'time', 'nice', 'env', 'command', 'exec', 'caffeinate', 'npx', 'uvx', 'bunx', 'sudo', 'timeout', 'gtimeout', 'xargs', 'then', 'do', 'else', '!', '{'])
@@ -128,6 +131,12 @@ export type Heavy = {
 
 export const isSkipped = (command: string) => command.includes('MACQ_SKIP=1')
 
+/** Flags of the runners that take the next word. */
+const VALUED = new Set(['-W', '-X', '-r', '--require', '--import', '--loader'])
+
+/** Whether a project gave this name: `x.sh` or `npm run build` is something else in the next one, `jest` is not. */
+const isOwn = (name: string) => /\.(py|sh|zsh|bash|[cm]?[jt]sx?|rb|pl|command)$/.test(name.split(' ')[0]!) || /^(npm run|make|just|rake) /.test(name)
+
 /** The names a program may be known by, as lib/programs.py makes them: `render.py`, `npm run build`, `jest`. */
 function names(words: string[]): string[] {
   let [first = '', ...rest] = words
@@ -135,7 +144,7 @@ function names(words: string[]): string[] {
   if (name === 'npm' && rest[0] === 'run') return [`npm run ${rest[1] ?? ''}`]
   if (/^(python[\d.]*|node|ruby|perl|java|deno|bun|sh|bash|zsh)$/.test(name)) {
     if (['-c', '-e', '-', '-lc'].includes(rest[0] ?? '-')) return []
-    const at = rest.findIndex(word => !word.startsWith('-'))
+    const at = rest.findIndex((word, i) => !word.startsWith('-') && !VALUED.has(rest[i - 1] ?? ''))
     if (at < 0) return []
     name = base(rest[at]!)
     rest = rest.slice(at + 1)
@@ -149,8 +158,11 @@ export async function findHeavy(
   command: string,
   isShortOnMemory: () => Promise<boolean>,
   learned: Learned = {},
+  cwd = '',
 ): Promise<Heavy | null> {
+  let folder = base(cwd)
   for (const words of parts(command)) {
+    if (words[0] === 'cd') folder = /^[-.~]*$/.test(base(words[1] ?? '')) ? '' : base(words[1]!)
     const rest = program(words)
     const name = base(rest[0] ?? '')
     if (rest.some(word => QUICK.has(word))) continue
@@ -159,10 +171,11 @@ export async function findHeavy(
     const sure = WITH_WORD.has(pair) ? pair : ALWAYS.has(name) ? name : null
     if (sure !== null) return { program: sure, why: `${sure} takes a lot of memory`, part, isSure: true }
     const listed = SOMETIMES.has(pair) ? pair : SOMETIMES.has(name) ? name : null
-    const seen = names(rest).find(one => learned[one]?.is)
+    const known_as = names(rest)
+    const seen = [...known_as.map(one => `${folder}: ${one}`), ...known_as.filter(one => !isOwn(one))].find(one => learned[one]?.is)
     const known = seen === undefined ? undefined : learned[seen]
     if (known?.is === 'light' || known?.is === 'server') continue
-    const maybe = listed ?? (known ? seen! : null)
+    const maybe = listed ?? (known ? seen!.replace(/^.*?: /, '') : null)
     if (maybe === null || isSmall(maybe, rest)) continue
     const takes = known ? `${maybe} takes about ${known.gb} GB${(known.cpu ?? 0) >= 1 ? ` and ${known.cpu} CPUs` : ''} on this Mac` : ''
     if (known?.is === 'huge') return { program: maybe, why: takes, part, isSure: false }

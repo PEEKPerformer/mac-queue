@@ -1,0 +1,43 @@
+# Runs on Macs that are not the author's: another size, another chip, another macOS, nothing installed.
+name: test
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: This Mac
+        run: sw_vers; sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu kern.memorystatus_level kern.memorystatus_vm_pressure_level; which -a python3; python3 --version; /usr/bin/python3 --version
+      - name: Homebrew has pueue ready to use only for Apple chips; an Intel Mac would build it for a quarter of an hour
+        if: runner.arch == 'ARM64'
+        run: brew install pueue jq
+      - name: Rules and forecasts, with the Python every Mac has
+        run: for t in tests/test_*.py; do /usr/bin/python3 $t || exit 1; done
+      - name: The queue, some parts at a time
+        if: runner.arch == 'ARM64'
+        run: |
+          mkdir out
+          parts="order limits cancel priority times board machines gates record room pressure updates runaway"
+          echo $parts | tr ' ' '\n' | xargs -P 3 -I{} sh -c 'zsh tests/test_queue.sh {} > out/{} 2>&1; echo "exit $?" >> out/{}'
+          cat out/* | grep -c '^ok'
+          ! grep -A3 -E '^FAIL|^exit [1-9]' out/*
+      - name: The mod
+        run: |
+          npm install -g @anthropic-ai/claude-code > /dev/null
+          claude plugin validate .
+          claude plugin test .
+      - name: A look at the Mac, as it is taken once a minute
+        run: |
+          HEAVYQ_DIR=$RUNNER_TEMP/q /usr/bin/python3 bin/macq _sample
+          jq -e '.free > 0 and .load > 0 and (.top | length) > 0' $RUNNER_TEMP/q/samples-*.jsonl

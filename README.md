@@ -13,7 +13,8 @@ shortened.
 
 ## Install
 
-You need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.287 or later.
+You need macOS, [Homebrew](https://brew.sh) and Claude Code 2.1.287 or later. On a Mac with an Intel chip
+Homebrew has to build pueue itself, which takes a while.
 
 ```bash
 brew install pueue
@@ -137,7 +138,7 @@ both.
   one at a time, so that each look sees what the last one did. After five minutes a job no longer
   waits for CPUs at all, since work outside the queue does not wait either.
 - **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
-  the memory it took before, with some to spare. It is still stopped only at the limit it asked for.
+  the memory it took before. How much to spare it learns from its own misses on your Mac. It is still stopped only at the limit it asked for.
 - **A queued job is not a slower job.** It runs like any other command. Only jobs with a priority under
   30 and those for the night take what CPU time is left over.
 - **Seconds go first.** A job that is known to be over in 30 seconds starts as soon as its memory is
@@ -145,9 +146,10 @@ both.
 - **Small jobs go on when memory is short.** macOS can report memory pressure for hours without a single
   job running, only from the apps that are open. Then a job of up to a sixteenth of the Mac's memory may
   start, alone and only if that memory is there.
-- **Large ones wait five minutes.** Then the first in line starts all the same if nothing else runs,
-  and macOS makes room by compressing what the open apps do not use. It waits on if they could not
-  make enough room, and it is stopped if the Mac gets into danger.
+- **A larger one waits, but not for ever.** The more memory it wants, the longer it waits, five minutes
+  at most. Then the first in line starts all the same if nothing else runs, and macOS makes room by
+  compressing what the open apps do not use. If they could hardly make enough, it waits fifteen minutes.
+  It is stopped if the Mac gets into danger.
 - **Small jobs do not cut in.** If the job in front only waits for CPUs, those behind it leave the next
   free ones to it.
 - **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.
@@ -159,7 +161,8 @@ Nothing here needs tuning by hand. The queue watches and adjusts:
 - **Programs.** Once a minute it looks at what the commands of your sessions take. A program that
   turns out to be heavy is held for the queue although nobody listed it, such as your own render
   script. A listed one that turns out to be small is no longer held. What counts as heavy depends on
-  the memory of your Mac. `macq learned` shows the table.
+  the memory of your Mac. It learns for each folder, since `run.sh` or `npm run build` is something else
+  in the next project. `macq learned` shows the table.
 - **Commands.** If the same command in the same folder was over in seconds the last times, it is let
   through. Servers and watchers, which never end, are never held.
 - **Memory and time.** From its second run on, a job is booked by what it used before, and the queue
@@ -186,9 +189,9 @@ folder's name and the heavy part of each command. It stays on your Mac, in
 
 ## You and the night shift
 
-- While the microphone is in use, or Keynote, PowerPoint, Figma or
-  [Spot](https://github.com/PEEKPerformer/spot) is presenting, no job starts. Running jobs go on. `macq queue` names the program that has the
-  microphone. Siri and simulators do not count.
+- While the microphone is in use, or Keynote, PowerPoint or Figma is presenting, no job starts. Running
+  jobs go on. `macq queue` names the program that has the microphone. Siri and simulators do not count.
+  Set `MACQ_SHOWS` to the names of other apps you present with, separated by `|`.
 - A job with a priority under 30 starts only after you have left the keyboard for five minutes or
   locked the screen.
 - A job sent with `--tonight` starts between 23:00 and 7:00, once you are away. In the morning a line
@@ -374,11 +377,14 @@ claude plugin test .
 python3 tests/test_forecast.py
 python3 tests/test_programs.py
 python3 tests/test_safety.py
+python3 tests/test_any_mac.py
 tests/test_queue.sh
 ```
 
 `tests/test_queue.sh` runs real jobs for about 20 seconds in a pueue daemon and ledger of its
-own. It needs `jq`.
+own. It needs `jq`. `tests/test_any_mac.py` runs the real rules on models of Macs from 8 to 192 GB with other
+people's work. The `test` workflow runs everything on macOS 15 and 26, and what needs no pueue on an
+Intel Mac.
 
 ## License
 

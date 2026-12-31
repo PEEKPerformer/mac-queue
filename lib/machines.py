@@ -136,7 +136,9 @@ code=$?; echo $(( $(date +%s) - began )) > ../ran; echo $code > ../exit.tmp; mv 
 
     def look(self, key, remote, offset):
         """(state, exit code or None, seconds it ran, new log text, new offset). States: waiting: ..., running, ended, lost."""
-        ask = f"squeue -h -j {remote} -o '%T %r' 2>/dev/null" if self.slurm else "kill -0 $(cat pid 2>/dev/null) 2>/dev/null && echo RUNNING"
+        # A busy or sleeping machine takes its time to begin: without a pid yet, a young job is not lost.
+        ask = (f"squeue -h -j {remote} -o '%T %r' 2>/dev/null" if self.slurm else
+               'if [ -s pid ]; then kill -0 $(cat pid) 2>/dev/null && echo RUNNING; elif [ -n "$(find . -maxdepth 0 -mmin -3)" ]; then echo STARTING; fi')
         r = self.bash(f"""cd {self.dir}/{key} || exit 9
 state=$({ask}); echo "$(cat exit 2>/dev/null)|$(cat ran 2>/dev/null)|$state"; tail -c +{offset + 1} log 2>/dev/null | head -c 200000""")
         if r.returncode == 9 or not r.stdout:
@@ -148,6 +150,8 @@ state=$({ask}); echo "$(cat exit 2>/dev/null)|$(cat ran 2>/dev/null)|$state"; ta
             return "ended", int(code), int(ran or 0), text, offset
         if state.startswith(("RUNNING", "COMPLETING")):
             return "running", None, 0, text, offset
+        if state == "STARTING":
+            return "starting", None, 0, text, offset
         if state:
             word, _, reason = state.partition(" ")
             return f"SLURM: {word.lower()}{', ' + reason if reason not in ('', 'None') else ''}", None, 0, text, offset

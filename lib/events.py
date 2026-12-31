@@ -62,14 +62,17 @@ def read(kind, days):
 # ---------------------------------------------------------------- the Mac, once a minute
 
 def _sysctl(*names):
-    return subprocess.run(["/usr/sbin/sysctl", "-n", *names], capture_output=True, text=True, timeout=10).stdout.strip().split("\n")
+    """Their values, "0" for one this macOS does not know: the numbers on compressed memory are missing on macOS 15."""
+    out = subprocess.run(["/usr/sbin/sysctl", *names], capture_output=True, text=True, timeout=10, env=gates.PLAIN).stdout
+    known = dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+    return [known.get(name, "0") for name in names]
 
 
 def users():
     """GB by program, the largest first, how many Claude processes there are, and all processes for lib/programs.py."""
     libproc, buf = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.create_string_buffer(1024)
-    out = subprocess.run(["/bin/ps", "-axo", "pid=,rss=,comm="], capture_output=True, text=True, timeout=20).stdout
-    lines = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,etime=,%cpu=,command="], capture_output=True, text=True, timeout=20).stdout
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,rss=,comm="], capture_output=True, text=True, timeout=20, env=gates.PLAIN).stdout
+    lines = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,etime=,%cpu=,command="], capture_output=True, text=True, timeout=20, env=gates.PLAIN).stdout
     use, claude, sizes = {}, 0, {}
     for line in out.splitlines():
         pid, rss, comm = line.split(None, 2)
@@ -98,7 +101,7 @@ def sample(running):
                        is_crowded=os.getloadavg()[0] > (os.cpu_count() or 4))
     except subprocess.TimeoutExpired:           # so busy that ps does not answer: then the rest matters all the more
         top, claude = {}, None
-    disk, battery = os.statvfs(Path.home()), re.search(r"(\d+)%; (\w+)", subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout)
+    disk, battery = os.statvfs(Path.home()), re.search(r"(\d+)%; (\w+)", subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, timeout=10, env=gates.PLAIN).stdout)
     swapped = re.search(r"used = ([\d.]+)M", swap)
     return {
         "t": round(time.time(), 1), "boot": int(re.search(r"sec = (\d+)", boot)[1]), "pressure": int(level),

@@ -900,7 +900,10 @@ def _sample(_):
         with h.locked():
             return [{"name": Path(j["cwd"]).name, "mem": j["mem"], "queued": bool(key_of(j["cmd"]))} for j in h.load() if j["state"] == "run"]
     if events.take_sample(running, lambda: gates.danger(h), ran_away) == "new day":
-        tidy()
+        try:
+            tidy()
+        except SystemExit:          # no pueue yet: the look at the Mac counts all the same
+            pass
 
 
 def tidy():

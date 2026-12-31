@@ -36,15 +36,16 @@ except ImportError:
 ROOT = Path(os.environ.get("HEAVYQ_DIR", Path.home() / ".cache/heavyq"))
 CAP_CPU = int(os.environ.get("HEAVYQ_CPU", max(2, (os.cpu_count() or 4) - 4)))
 CAP_MEM = float(os.environ.get("HEAVYQ_MEM") or os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**31)
-RESERVE_GB = 2.5         # left for everything outside the queue
+RAM_GB = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+RESERVE_GB = min(4, 0.15 * RAM_GB)       # left for everything outside the queue
 COMPRESSED_MAX = 0.6     # share of the kernel's compressed-memory limit; at 1 macOS panics
 SETTLE_S = 45            # a job this young has not taken its memory yet
-SPARE_GB = 1.5           # the same beyond the budget, where only room_gb counts
+SPARE_GB = min(2.5, 0.1 * RAM_GB)        # the same beyond the budget, where only room_gb counts
 PATIENCE_S = float(os.environ.get("HEAVYQ_PATIENCE", 300))       # no job waits longer than this for CPUs alone: work outside the queue does not wait either
 QUICK_S = 30             # a job known to be over in this time costs the others next to nothing
 STAGGER_S = float(os.environ.get("HEAVYQ_STAGGER", 15))          # over the budget one job starts at a time, so that the next look sees the last one
 CPUS = os.cpu_count() or 4
-MIN_DISK_GB = 10
+MIN_DISK_GB = max(4, min(10, shutil.disk_usage("/").total / 1e9 / 50))      # macOS needs some for swap
 STEP = 10**15            # one point of priority, in ns: more than any job may wait
 SIM = os.environ.get("HEAVYQ_SIM", "")   # name prefix; empty leaves every simulator alone
 #            cpu mem  locks that only one job may hold
@@ -194,20 +195,25 @@ def slips_in(me, running, ahead):
             and me["mem"] + sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S) <= room_gb() - SPARE_GB / 2)
 
 
+def patience(job):
+    """How long a job waits for memory before it may lean on the open apps for it: the more it wants, the longer."""
+    return PATIENCE_S * min(1, job["mem"] / CAP_MEM)
+
+
 def may_lean(job, waited=None):
-    """Whether a job may start under memory pressure and have the open apps make room: macOS compresses what they do not use.
-    With nothing in the queue running, the pressure comes from those apps and can last all day. Over 28 jobs of 2.5 GB and more,
-    free memory fell by about half of what the job took. _guard stops the job if the Mac gets into danger all the same."""
+    """Whether a job may start although its memory is not there, and have the open apps make room: macOS compresses what they
+    do not use. With nothing in the queue running, only those apps are in the way, and that can last all day. Over 28 jobs of
+    2.5 GB and more, free memory fell by about half of what the job took. In the end one job alone always gets its turn, as it
+    would without a queue: on a small Mac the memory may never be there. _guard stops it if the Mac gets into danger."""
     waited = time.time() - job["since"] if waited is None else waited
-    return (bool(job.get("leans")) and waited > PATIENCE_S and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX / 2
-            and job["mem"] / 2 <= free_gb() - sysctl("hw.memsize") / 2**30 / 10)
+    return (bool(job.get("leans")) and pressure() < 4 and compressed() < COMPRESSED_MAX / 2
+            and (waited > patience(job) and job["mem"] / 2 <= free_gb() - RAM_GB / 10 or waited > 3 * PATIENCE_S))
 
 
 def squeezes_in(me, running, ahead):
     """Whether a small job may start although memory is short. macOS can report that for hours without a single job running,
     and waiting changes nothing about it. Alone, in memory that is really there, and in turn: a smaller one in front goes first."""
-    small = sysctl("hw.memsize") / 2**30 / 16
-    return (not running and me["mem"] <= small and me["mem"] <= room_gb() - SPARE_GB / 2
+    return (not running and me["mem"] <= RAM_GB / 16 and me["mem"] <= room_gb() - SPARE_GB / 2
             and 2 <= pressure() < 4 and compressed() < COMPRESSED_MAX / 2
             and not any("sent" in j and not j["locks"] and j["mem"] <= me["mem"] or may_lean(j) for j in ahead))
 
@@ -224,7 +230,7 @@ def blocked_by(me, jobs):
         return f"lock {'+'.join(sorted(clash))}"
     if slips_in(me, running, ahead) or squeezes_in(me, running, ahead):
         return None
-    if not running and may_lean(me) and not any(may_lean(j) for j in ahead):
+    if not running and may_lean(me) and not any(j.get("leans") for j in ahead):         # those in front get their turn first
         return None
     ahead_cpu, ahead_mem = kept_for(running, ahead)
     cpu = CAP_CPU - ahead_cpu - sum(j["cpu"] for j in running)
@@ -243,16 +249,18 @@ def blocked_by(me, jobs):
             return f"busy CPUs (load {busy():.0f})"
         if just_started or full or (over_mem or not patient) and not has_memory(me, running, ahead_mem):
             return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB; really there: {room_gb():.1f} GB)"
+    turn = ""
+    if not running and not ahead and me.get("leans"):
+        left = (patience(me) if may_lean(me, waited=patience(me) + 1) else 3 * PATIENCE_S) - (time.time() - me["since"])
+        turn = f"starts all the same in {max(0, left) // 60 + 1:.0f} min if nothing else runs"
     if pressure() >= 2:
-        left = PATIENCE_S - (time.time() - me["since"])
-        soon = left > 0 and not running and not ahead and may_lean(me, waited=PATIENCE_S + 1)
-        return "memory pressure" + (f" (starts all the same in {left // 60 + 1:.0f} min if nothing else runs)" if soon else "")
+        return "memory pressure" + (f" ({turn})" if turn else "")
     if me["locks"] and compressed() > COMPRESSED_MAX:
         return f"compressed memory ({compressed():.0%} of what makes macOS crash; a restart empties it)"
     claimed = sum(j["mem"] for j in running if time.time() - j["since"] < SETTLE_S)
     room = free_gb() - claimed - RESERVE_GB
     if me["mem"] > room:
-        return f"free memory (room for {max(room, 0):.1f} GB, needs {me['mem']:g})"
+        return f"free memory (room for {max(room, 0):.1f} GB, needs {me['mem']:g}{'; ' if turn else ''}{turn})"
     return None
 
 
@@ -311,7 +319,7 @@ def run(a):
             idle = why and not held and has_memory(me, [j for j in jobs if j["state"] == "run"])
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
-                if pressure() >= 2:
+                if pressure() >= 2 or me["mem"] > free_gb() - RESERVE_GB:
                     env["HEAVYQ_TIGHT"] = "1"           # _guard watches over a job that starts when memory is short already
                 try:
                     child = subprocess.Popen(["nice", "-n", "0" if me["priority"] >= 50 else "10", *cmd], start_new_session=True, env=env)
