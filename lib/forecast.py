@@ -50,6 +50,15 @@ def usual(history, like, on="mac"):
     return None
 
 
+def peaks(history, like):
+    """GB the same job took the last times on this Mac, by the surest mark that finds any."""
+    for mark in like:
+        found = [run["peak"] for run in history if mark in run["like"] and run.get("peak") and run.get("on", "mac") == "mac"][-LAST:]
+        if found:
+            return found
+    return []
+
+
 def is_no_xcode(command):
     """Whether a build surely leaves Xcode alone, so that two of them may run side by side. A script may call anything."""
     tool = re.match(rf"(?:{GO_TO})?(?:\w+=\S+\s+)*(?:npx |pnpm exec |uv run )?(?:\./)?([\w.-]+)", command)

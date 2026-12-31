@@ -257,6 +257,9 @@ def blocked_by(me, jobs):
     clash = {lock for j in running + ahead for lock in j["locks"]} & set(me["locks"])
     if clash:
         return f"lock {'+'.join(sorted(clash))}"
+    if me.get("go") and pressure() < 4 and compressed() < COMPRESSED_MAX:         # its session saw the facts and decided so
+        fresh = any(j.get("go") and time.time() - j["since"] < SETTLE_S for j in running)
+        return "another job started early, whose memory is not known yet" if fresh else None
     if slips_in(me, running, ahead) or squeezes_in(me, running, ahead):
         return None
     if not running and may_lean(me) and not any(j.get("leans") for j in ahead):         # those in front get their turn first
@@ -345,7 +348,7 @@ def run(a):
             idle = why and not held and has_memory(me, [j for j in jobs if j["state"] == "run"])
             if why is None:
                 env = dict(os.environ, HEAVYQ_JOB=me["id"], HEAVY_CPUS=str(me["cpu"]))
-                if pressure() >= 2 or me["mem"] > free_gb() - RESERVE_GB:
+                if me.get("go") or pressure() >= 2 or me["mem"] > free_gb() - RESERVE_GB:
                     env["HEAVYQ_TIGHT"] = "1"           # _guard watches over a job that starts when memory is short already
                 try:
                     child = subprocess.Popen(["nice", "-n", "0" if me["priority"] >= 50 else "10", *cmd], start_new_session=True, env=env)

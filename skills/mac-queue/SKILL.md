@@ -33,7 +33,8 @@ The queue is there so that sessions get more done at once, not less. An idle Mac
 
 1. Look at `macq queue`, then submit with a priority and a reason. The job keeps the current directory and environment.
 2. Run `macq wait ID` with `run_in_background: true` and carry on or end the turn. You are called back when the job ends. Do not poll with sleep loops. Exception: in a session without a person (`claude -p`, the Agent SDK, a refusal that says so) nothing can call you back, so wait in the foreground.
-3. Read the first line `macq wait` prints. `peak 2.1 of 4 GB` tells you what to ask for next time.
+3. If `macq wait` ends with exit code 75, the job has not ended: it needs a decision, and it is yours. See the next section.
+4. Read the first line `macq wait` prints. `peak 2.1 of 4 GB` tells you what to ask for next time.
 
 | Profile | CPU | GB | Only one at a time |
 |---|---|---|---|
@@ -43,7 +44,18 @@ The queue is there so that sessions get more done at once, not less. An idle Mac
 | test: xcodebuild test | 4 | 5 | Xcode and simulator |
 | ml: Whisper, Cellpose, local models | 4 | 6 | ML |
 
-For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs. One that takes more goes on, and the queue makes room for it; it is stopped only when the Mac is about to run out of memory or the job runs away (state KILLED, exit 137, and its log says what to do next). `--time` defaults to 12h (state TIMEOUT, exit 124).
+For anything else, such as a render, give `--cpu` and `--mem`. Ask for what the job needs. One that takes more goes on, and the queue makes room for it. If that gets the Mac into trouble it is paused and you are asked. State KILLED, exit 137, means that nobody answered or that pausing did not help; its log says what to do next. `--time` defaults to 12h (state TIMEOUT, exit 124).
+
+## When the queue asks you
+
+The queue knows the Mac, you know the work. So at two moments `macq wait` comes back early with the facts and the choices:
+
+- **The job waits for memory, and no other job is in the way.** `macq start ID --why REASON` starts it at once and slows everything else for a while; waiting costs only time.
+- **The job is paused, because it takes far more than it asked for or the Mac runs out.** `macq continue ID --mem N --why REASON` lets it go on; `macq cancel ID` ends it.
+
+There is no right answer in general. Weigh who needs the result and when, how far the job is (`macq log ID`), whether it can be repeated or split, whether you left something open that takes the memory, and what the user is doing at the Mac. Decide yourself; ask the user only if it is their work that would suffer. Then run `macq wait ID` again. Your reason is kept, and how it went is shown to whoever decides next.
+
+If you say nothing, a waiting job starts by itself after some minutes, and a paused one goes on when there is room or is stopped after half an hour.
 
 ## Other machines
 

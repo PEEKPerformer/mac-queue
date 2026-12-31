@@ -3,12 +3,12 @@
 # With no argument the parts run side by side, each with a daemon of its own.
 HERE=${0:A:h}
 if [[ -z $1 ]]; then
-  pids=(); for part in order limits cancel priority times board machines gates record room pressure others updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
+  pids=(); for part in order limits cancel priority times board machines gates record room pressure choices others updates runaway; do $HERE/test_queue.sh $part & pids+=($!); done
   fail=0; for p in $pids; do wait $p || fail=1; done; exit $fail
 fi
 cd $HERE/..; MACQ=$PWD/bin/macq; D=$(mktemp -d /tmp/macqtest.XXXX); mkdir -p $D/{data,rt,q}
 print "shared:\n  pueue_directory: $D/data\n  runtime_directory: $D/rt\n  unix_socket_path: $D/rt/s\ndaemon: {}\nclient: {}" > $D/c.yml
-export MACQ_SESSION=1 MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_PMSET="SleepDisabled 1"
+export MACQ_SESSION=1 MACQ_WAKE=off HEAVYQ_LOAD=99 HEAVYQ_ROOM=0.1 MACQ_ASSERTIONS="" MACQ_IDLE=9999 MACQ_HOUR=12 MACQ_CRITICAL=2 MACQ_PMSET="SleepDisabled 1"
 export PUEUE_CONFIG_PATH=$D/c.yml HEAVYQ_DIR=$D/q HEAVYQ_FREE=16 HEAVYQ_COMPRESSED=0 HEAVYQ_PRESSURE=1 HEAVYQ_CPU=8
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID MACQ_BY       # these jobs are the user's unless a test says otherwise
 pueued -d >/dev/null; sleep 0.5
@@ -58,7 +58,7 @@ limits)
   until $MACQ queue | grep -q 'hog .*1 cpu, 0.[3-9] GB'; do sleep 0.3; done
   ok "a job over its memory goes on and counts with what it takes" "$($MACQ queue | grep hog)" "RUNNING"; go hog
   ok "and what it did is not lost" "$($MACQ wait $hog; echo code=$?)" "COMPLETED*of 0.1 GB*code=0"
-  ok "it is stopped when the Mac is about to run out" "$($MACQ wait $tight; echo code=$?)" "KILLED*about to run out of memory*ask for --mem 1*code=137"
+  ok "it is stopped when the Mac is about to run out" "$($MACQ wait $tight; echo code=$?)" "KILLED*out of memory although the job was paused*ask for --mem 1*code=137"
   ok "one too large for this Mac is to be split, not sent with more" "$($MACQ wait $giant)" "KILLED*gets 0.35 GB at most*Split the work*try --mem 0.35" ;;
 priority)
   export HEAVYQ_CPU=1
@@ -226,7 +226,28 @@ pressure)
   go alone; ok "then it is its turn" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
   export HEAVYQ_FREE=$(( ram / 10 + 0.3 )); three=$(HEAVYQ_PATIENCE=30 sub -n toomuch --mem $big -- echo toomuch); sleep 6; ok "later if the apps cannot make that much room" "$(HEAVYQ_PATIENCE=30 short toomuch)" "PENDING*memory pressure"
   export HEAVYQ_FREE=16; HEAVYQ_ROOM=9; four=$(sub -n next --mem 0.2 -- echo next); ok "a small one does not take the turn of a large one" "$(short next)" "PENDING*memory pressure"; $MACQ cancel $three $four >/dev/null
-  ok "it is stopped if the Mac gets into danger" "$(HEAVYQ_TIGHT=1 HEAVYQ_COMPRESSED=0.9 MACQ_RAM=2 $MACQ _guard --key none --mem 2 -- ${EAT/SECS/99}; echo code=$?)" "of the 2 GB it asked for, and the Mac is about to run out*the open apps left too little*code=137" ;;
+  ok "it is stopped if the Mac gets into danger" "$(HEAVYQ_TIGHT=1 HEAVYQ_COMPRESSED=0.9 MACQ_RAM=2 $MACQ _guard --key none --mem 2 -- ${EAT/SECS/99}; echo code=$?)" "of the 2 GB it asked for*out of memory although*the open apps left too little*code=137" ;;
+choices)
+  export HEAVYQ_PRESSURE=2 HEAVYQ_ROOM=0.1 MACQ_ASK_AFTER=1; quarter=$(( $(sysctl -n hw.memsize) / 2**32 ))
+  agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
+  from() { agent $1 submit "${@:2}" | sed -n 's/^job \([0-9]*\) submitted.*/\1/p' }
+  a=$(from s1 -n big --mem $quarter -- echo ran); asked=$(agent s1 wait $a; echo code=$?)
+  ok "a job that waits for memory wakes its session" "$asked" "has NOT started yet*asked for*macOS calls*never ran here before*macq start $a --why*starts by itself in about*macq cancel $a*code=75"
+  ok "once" "$(CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=s1 perl -e 'alarm 7; exec @ARGV' $MACQ wait $a 2>&1 | grep -c choices)" "0"
+  ok "another session cannot decide for it" "$(agent s2 start $a --why 'in a hurry')" "another session sent job $a"
+  ok "nor its own without a reason" "$(agent s1 start $a)" "say why"
+  ok "its own can" "$(agent s1 start $a --why 'the user waits for it'; agent s1 wait $a)" "starts now*COMPLETED*ran"
+  ok "a person at a terminal is not asked" "$(b=$(sub -n mine --mem $quarter -- echo mine); perl -e 'alarm 6; exec @ARGV' $MACQ wait $b 2>&1; $MACQ start $b; $MACQ wait $b)" "mine waits:*starts now*COMPLETED"
+  export MACQ_RAM=1; hungry() { print "python3 -c 'import os,time; b=os.urandom(1<<20)*300; [time.sleep(0.2) for _ in iter(lambda: os.path.exists(\"$D/go-$1\"), True)]; print(\"done\")'" }
+  c=$(from s1 -n hungry --mem 0.1 -- "$(hungry c)"); asked=$(agent s1 wait $c; echo code=$?)
+  ok "one that takes too much is paused, not stopped" "$asked" "is PAUSED, it has not ended*0.3 GB of the 0.1 GB it asked for*macq continue $c --mem N*macq cancel $c*code=75"
+  ok "it stands still" "$($MACQ queue | grep hungry; ps -axo state=,command= | grep '[g]o-c' | cut -c1 | sort -u | tr -d '\n')" "RUNNING*paused at 0.3 GB, its session decides*T"
+  ok "not less than it has, not more than the Mac" "$(agent s1 continue $c --mem 0.2 --why x; agent s1 continue $c --mem 9 --why x)" "takes 0.3 GB already*at most on this Mac"
+  ok "and goes on when its session says so" "$(agent s1 continue $c --mem 0.5 --why 'nearly there'; go c; agent s1 wait $c)" "goes on, with up to 0.5*COMPLETED*done"
+  e=$(from s1 -n stopped --mem 0.1 -- "$(hungry e)"); agent s1 wait $e >/dev/null; $MACQ cancel $e >/dev/null; sleep 4
+  ok "a paused one can be cancelled" "$($MACQ queue | grep ' stopped '; ps -axo command= | grep -c '[g]o-e')" "CANCELLED*0"
+  ok "nobody answers: it is stopped in the end" "$($MACQ wait $(MACQ_UNANSWERED=4 sub -n silent --mem 0.1 -- "$(hungry f)"))" "KILLED*nobody said what to do"
+  ok "it is on record what was asked and chosen" "$(jq -c 'select(.e == "asked" or .e == "chose") | [.about // .what, .why // ""]' $D/q/events-*.jsonl | tr '\n' ' ')" '"start",""*"start","the user waits for it"*"paused"*"continue","nearly there"*' ;;
 others)
   # What differs from one person to the next: time zone, shell, Python, settings, how many jobs wait.
   now=$(sub -n home -p sim --cpu 1 --mem 0.5 -- "$(hold home)"); running home

@@ -80,6 +80,8 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq queue` | Lists running, waiting and recent jobs, with the reason each one waits |
 | `macq wait ID` | Blocks until the job ends, then exits with the job's code |
 | `macq log ID` | Prints the output so far |
+| `macq start ID` | Starts a job now that waits for memory, with `--why REASON` |
+| `macq continue ID` | Lets a paused job go on, with `--mem N --why REASON` |
 | `macq cancel ID` | Stops a job or takes it out of the queue |
 | `macq move ID` | Changes a waiting job's place, with `--priority N --why REASON` or `--first` |
 | `macq where -- COMMAND` | Says when each machine would start and finish a job |
@@ -139,7 +141,8 @@ both.
   one at a time, so that each look sees what the last one did. After five minutes a job no longer
   waits for CPUs at all, since work outside the queue does not wait either.
 - **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
-  the memory it took before. How much to spare it learns from its own misses on your Mac. It is still stopped only at the limit it asked for.
+  the memory it took before. How much to spare it learns from its own misses on your Mac. What it asked for stays the limit its session is
+  asked about.
 - **A queued job is not a slower job.** It runs like any other command. Only jobs with a priority under
   30 and those for the night take what CPU time is left over.
 - **Seconds go first.** A job that is known to be over in 30 seconds starts as soon as its memory is
@@ -150,10 +153,27 @@ both.
 - **A larger one waits, but not for ever.** The more memory it wants, the longer it waits, five minutes
   at most. Then the first in line starts all the same if nothing else runs, and macOS makes room by
   compressing what the open apps do not use. If they could hardly make enough, it waits fifteen minutes.
-  It is stopped if the Mac gets into danger.
+  Its session may start it sooner. See [Who decides](#who-decides).
 - **Small jobs do not cut in.** If the job in front only waits for CPUs, those behind it leave the next
   free ones to it.
 - **A job that waits for a lock blocks nobody else.** Those behind it may go ahead if they fit.
+
+## Who decides
+
+The queue knows the Mac. The agent knows the work: who waits for the result, how far a job is, whether half
+of it would do, what it left open. So where a rule would have to guess, the agent reads the facts and the
+choices, and decides:
+
+- **A job waits for memory, and no other job is in the way.** Its session reads what holds the memory,
+  what the job took before and how such starts went lately. It can start the job at once, wait, make it
+  smaller, free memory or send it elsewhere.
+- **A job takes far more than it asked for, or the Mac runs out.** It is paused, not stopped. Its session
+  can let it go on with a new limit, wait for room, or end it.
+- **Priority** is the sessions' own to set and to argue about. See [Priority](#priority).
+
+Every choice needs a reason, and the record of how it went is part of the facts next time. If nobody
+answers, something sensible happens by itself. Rules alone decide only what goes faster than anybody can
+think: a command that fills the memory in seconds, or a Mac about to crash.
 
 ## What it learns
 
@@ -360,8 +380,8 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 ## Limits
 
 - macOS has no hard memory limits like Linux cgroups. `macq` looks at each job every two seconds. One
-  that takes more than it asked for goes on, and the others make room for it. It is stopped only when
-  the Mac is about to run out of memory, or when it runs away. A very fast leak can get past that.
+  that takes more than it asked for goes on, and the others make room for it. If that gets the Mac into
+  trouble it is paused, and its session decides. A program that talks to a paused one may give up on it.
 - A job keeps the Mac from idle sleep. Closing the lid still stops it.
 - pueue saves each job's environment, API keys included, in
   `~/Library/Application Support/pueue`. Do not share that folder or the output of

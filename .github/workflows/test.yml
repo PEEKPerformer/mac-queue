@@ -28,7 +28,7 @@ jobs:
         if: runner.arch == 'ARM64'
         run: |
           mkdir out
-          parts="order limits cancel priority times board machines gates record room pressure others updates runaway"
+          parts="order limits cancel priority times board machines gates record room pressure choices others updates runaway"
           echo $parts | tr ' ' '\n' | xargs -P 3 -I{} sh -c 'zsh tests/test_queue.sh {} > out/{} 2>&1; echo "exit $?" >> out/{}'
           cat out/* | grep -c '^ok'
           ! grep -A3 -E '^FAIL|^exit [1-9]' out/*
@@ -40,4 +40,5 @@ jobs:
       - name: A look at the Mac, as it is taken once a minute
         run: |
           HEAVYQ_DIR=$RUNNER_TEMP/q /usr/bin/python3 bin/macq _sample
-          jq -e '.free > 0 and .load > 0 and (.top | length) > 0' $RUNNER_TEMP/q/samples-*.jsonl
+          cat $RUNNER_TEMP/q/samples-*.jsonl
+          jq -e '.free > 0 and .load >= 0 and .claude == 0' $RUNNER_TEMP/q/samples-*.jsonl

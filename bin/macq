@@ -13,6 +13,9 @@ __doc__ = """macq: a Slurm-style job queue for this Mac.
     macq queue                what is running, waiting (and why), and recently finished
     macq wait ID [ID ...]     block until done, print the end of the log, exit with the job's code
     macq log ID [-n LINES]    output so far
+                              an agent is woken earlier, exit code 75, when the job needs a decision
+    macq start ID --why REASON                 start a job now that waits for memory
+    macq continue ID [--mem N] --why REASON    let a paused job go on, with N GB at most
     macq cancel ID [ID ...]   stop a job, or take it out of the queue
     macq move ID --priority N --why REASON     change a waiting job's place, anyone's
     macq move ID --first      put it before everything else that waits (you, not an agent)
@@ -38,8 +41,8 @@ say why, and the session that sent it is told. A place the user gave a job stays
 The times shown come from how long the same job took before in the same project.
 
 macOS has no hard memory limits, so each job is watched instead. One that takes more
-than it asked for goes on, and counts with what it takes; it is stopped only if the
-Mac is about to run out of memory, or if it runs away.
+than it asked for goes on, and counts with what it takes. When that gets the Mac into
+trouble it is paused, and the session that sent it decides what becomes of it.
 """
 import argparse, ctypes, fcntl, json, math, os, re, resource, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time, traceback
 from contextlib import contextmanager
@@ -88,6 +91,7 @@ if "MACQ_ROOT" in os.environ:       # inside a job on another machine, HEAVYQ_DI
     os.environ["HEAVYQ_DIR"] = os.environ["MACQ_ROOT"]
 elif os.environ.get("MACQ_ON"):
     os.environ.pop("HEAVYQ_DIR", None)
+import choices  # noqa: E402
 import events  # noqa: E402
 import forecast  # noqa: E402
 import gates  # noqa: E402
@@ -100,6 +104,8 @@ MAX_WAIT = 7 * 86400
 LONGEST_POST = 3 * 86400
 GRACE = 10                 # seconds between asking a job to stop and killing it
 POLL = 2
+PAUSES = 3                  # then it is stopped: it grows whatever its session says
+CRITICAL_S = float(os.environ.get("MACQ_CRITICAL", 30))             # how long the Mac may stay out of memory with the job paused
 os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"      # an app's PATH lacks these
 
 
@@ -257,7 +263,7 @@ def submit(a):
     if on:
         keep(h, key, on=on.name, gpu=a.gpu, bring=a.bring or [], bundle=str(bundle) if bundle else None, limit=limit, name=name)
     keep(h, key, tonight=a.tonight, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
-         cpu=cpu, mem=book, locks=locks, like=like)
+         cpu=cpu, mem=book, asks=mem, locks=locks, like=like)
     if learned and abs(book - mem) >= 0.2:
         print(f"set aside {book:g} GB for it, going by what it used before; it is stopped only beyond {max(mem, book):g}")
     inner = shlex.join([str(HERE / "macq"), "_run", "--key", key, "-p", profile, "--cpu", str(cpu),
@@ -352,7 +358,9 @@ def states():
             else:
                 add(i, t["label"], "PENDING", f"on {on}: {there}", time.time() - job["since"], known)
         elif kind == "Running" and job and job["state"] == "run":
-            add(i, t["label"], "RUNNING", f"{job['cpu']} cpu, {job['mem']:g} GB", time.time() - job["since"], known)
+            held_at = known.get("paused")
+            add(i, t["label"], "RUNNING", f"paused at {held_at['gb']:.1f} GB, its session decides" if held_at else f"{job['cpu']} cpu, {job['mem']:g} GB",
+                time.time() - job["since"], known)
         elif kind == "Running":
             add(i, t["label"], "PENDING", (job and why.get((on, job["id"]))) or "starting", ran, known,
                 job["ticket"] if job else h.ticket(known.get("priority", 50), known.get("sent") or time.time_ns()))
@@ -652,11 +660,14 @@ def wait(a):
         a.ids = [int(i) for i in a.ids if i not in there]
     except ValueError:
         sys.exit("macq: a job is a number, or CLUSTER:NUMBER for one that macq did not send")
-    known(a.ids)
+    tasks = known(a.ids)
     for r in states()[3]:
         if r["id"] in a.ids and r["state"] == "PENDING":
             print(f"job {r['id']} {r['name']} waits: {r['detail']}", flush=True)
-    pueue("wait", "-q", *map(str, a.ids), check=False)
+    if caller()["user"] or a.to_the_end:
+        pueue("wait", "-q", *map(str, a.ids), check=False)
+    else:
+        until_asked({i: (tasks[i]["label"], key_of(tasks[i]["command"])) for i in a.ids})
     rows, worst = {r["id"]: r for r in states()[3]}, 0
     for i in a.ids:
         state, detail = rows[i]["state"], rows[i]["detail"]
@@ -666,6 +677,100 @@ def wait(a):
         code = int(failed[1]) if failed else 0 if state == "COMPLETED" else 1
         worst = worst or code
     sys.exit(worst)
+
+
+def until_asked(jobs):
+    """Waits for the jobs, but ends early, with exit code 75, when one of them needs a decision: that is what wakes the agent."""
+    h = heavy()
+    pueued = subprocess.Popen(["pueue", "--color", "never", "wait", "-q", *map(str, jobs)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while pueued.poll() is None:
+        for i, (name, key) in jobs.items():
+            question = asks(h, i, name, key)
+            if question:
+                pueued.terminate()
+                print(question, flush=True)
+                sys.exit(75)
+        try:
+            pueued.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def asks(h, i, name, key):
+    """What this job wants to know from its session, once for each time it comes up."""
+    known = about(h, key)
+    if known.get("on") or not key:
+        return None
+    peaks = forecast.peaks(history(), known.get("like", []))
+    paused, asked = known.get("paused"), known.get("asked_about") or {}
+    if paused and asked.get("paused") != paused["at"]:
+        keep(h, key, asked_about={**asked, "paused": paused["at"]})
+        events.log("asked", key=key, about="paused", gb=round(paused["gb"], 1))
+        return choices.in_trouble(h, i, name, paused, peaks, after_stop(paused["gb"], min(h.CAP_MEM, gates.ram_gb() / 2), paused["asked"]))
+    if "start" in asked:
+        return None
+    with briefly(h):
+        jobs = h.load()
+    job = next((j for j in jobs if key_of(j["cmd"]) == key), None)
+    if not job or not choices.may_choose(h, job, jobs):
+        return None
+    keep(h, key, asked_about={**asked, "start": time.time()})
+    events.log("asked", key=key, about="start", free=round(h.free_gb(), 1), pressure=h.pressure())
+    return choices.to_start(h, i, name, job, known.get("asks", job["mem"]), peaks)
+
+
+def own(i):
+    """The task and what is kept on it, if it is for this caller to decide about."""
+    task, h, by = known([i])[i], heavy(), caller()
+    key = key_of(task["command"])
+    now = about(h, key)
+    if "Done" in task["status"]:
+        sys.exit(f"macq: job {i} has ended")
+    if not by["user"] and (now.get("sender") or {}).get("session") != by["session"]:
+        sys.exit(f"macq: another session sent job {i}, so it decides. To change its turn, macq move {i} --priority N --why REASON.")
+    return h, key, now, by
+
+
+def chose(key, what, now, by, why, **more):
+    since = (now.get("asked_about") or {}).get("start" if what == "start" else "paused")
+    events.log("chose", key=key, what=what, by="user" if by["user"] else by["session"], why=one_line(why) or None, after=round(time.time() - since) if since else None, **more)
+
+
+def start(a):
+    """Starts a job that waits for memory at once. Its session, or the user, has seen what that means."""
+    h, key, now, by = own(a.id)
+    if not a.why and not by["user"]:
+        sys.exit("macq: say why with --why. The record of how such starts go is what the next one is judged by.")
+    with h.locked():
+        job = next((j for j in h.load() if key_of(j["cmd"]) == key), None)
+        if not job:
+            sys.exit(f"macq: job {a.id} waits for something else: macq queue")
+        if job["state"] == "run":
+            sys.exit(f"macq: job {a.id} runs already")
+        job.update(go=True)
+        h.save(job)
+        jobs = h.load()
+        held = job.get("held") if job["state"] == "held" else h.blocked_by(job, jobs)
+    chose(key, "start", now, by, a.why, free=round(h.free_gb(), 1), pressure=h.pressure())
+    print(f"job {a.id} " + (f"starts as soon as this is over: {held}" if held else "starts now") + f". If memory runs out it is paused and you are asked. Go on with: macq wait {a.id}")
+
+
+def go_on(a):
+    """Lets a paused job go on, with as much memory as its session now thinks it needs."""
+    h, key, now, by = own(a.id)
+    paused, most = now.get("paused"), choices.MOST * gates.ram_gb()
+    if not paused:
+        sys.exit(f"macq: job {a.id} is not paused")
+    if not a.why and not by["user"]:
+        sys.exit("macq: say why with --why")
+    mem = a.mem or paused["gb"] * 1.5
+    if mem > most:
+        sys.exit(f"macq: one job may take {most:.0f} GB at most on this Mac, whoever asks")
+    if mem < paused["gb"]:
+        sys.exit(f"macq: it takes {paused['gb']:.1f} GB already, so --mem has to be more")
+    keep(h, key, answer={"at": time.time(), "mem": mem})
+    chose(key, "continue", now, by, a.why, mem=round(mem, 1))
+    print(f"job {a.id} goes on, with up to {mem:.1f} GB. Go on with: macq wait {a.id}")
 
 
 def cancel(a):
@@ -1015,6 +1120,13 @@ def stats(a):
             where_to[e["on"]] = where_to.get(e["on"], 0) + 1
         print(f"\nJobs      {len(sent)} sent ({', '.join(f'{n} to {m}' for m, n in where_to.items())}), {good} passed, {len(ended) - good} did not, "
               f"{len(killed)} killed over memory, {len(of('moved'))} moved")
+        asked, did = of("asked"), of("chose")
+        if asked:
+            code = {e["key"]: e["code"] for e in ended}
+            early = [e for e in did if e["what"] == "start"]
+            print(f"Choices   sessions were asked {len(asked)} times: {sum(e['about'] == 'start' for e in asked)} about a job that waited for memory, "
+                  f"{sum(e['about'] == 'paused' for e in asked)} about a paused one. {len(early)} started at once ({sum(code.get(e['key']) == 0 for e in early)} passed), "
+                  f"{len(did) - len(early)} let go on ({sum(code.get(e['key']) == 0 for e in did if e['what'] == 'continue')} passed)")
         waits = [e.get("waited") or 0 for e in start]
         print(f"Waiting   {span(middle(waits))} typically, {span(max(waits, default=0))} at most")
         total = {}
@@ -1180,6 +1292,7 @@ def _guard(a):
         os.setpgrp()
     stop = {"why": None, "code": 0, "at": 0}
     limit, peak, sims, began = a.mem * 2**30, 0, 0, time.time()
+    paused, pauses, rested, allowed, calm = None, 0, 0, 0, 0
     known, ram, tight, critical = about(h, a.key), gates.ram_gb(), 0, 0
     leans = os.environ.pop("HEAVYQ_TIGHT", None) == "1"
     has_sim = "sim" in (known.get("locks") or [])
@@ -1189,11 +1302,29 @@ def _guard(a):
     def halt(why, code):
         if stop["why"] is None:
             stop.update(why=why, code=code, at=time.time())
-            for pid in family(me):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            to_all(signal.SIGTERM)
+            to_all(signal.SIGCONT)              # one that is paused would not hear it
+
+    def to_all(sig):
+        for pid in family(me):
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def pause(gb, why):
+        for _ in range(2):                      # again for what was started meanwhile
+            to_all(signal.SIGSTOP)
+        with h.locked():
+            keep(h, a.key, paused={"at": time.time(), "gb": gb, "asked": max(a.mem, allowed), "why": why})
+        events.log("paused", key=a.key, gb=round(gb, 1), why=why)
+        return time.time()
+
+    def go_on(by):
+        with h.locked():
+            keep(h, a.key, paused=None)
+        to_all(signal.SIGCONT)
+        events.log("continued", key=a.key, by=by, after=round(time.time() - paused))
 
     signal.signal(signal.SIGTERM, lambda *_: halt("told to stop", 143))
     # A job runs like any other command. Only one that keeps out of the user's way anyway takes what CPU time is left.
@@ -1221,15 +1352,34 @@ def _guard(a):
         sims = max(sims, simulators()) if has_sim else 0
         if os.getppid() != parent:
             halt("cancelled", 143)
+        elif paused and not stop["why"]:
+            # Its session decides. Nobody has to: with room again it goes on, and if that never comes it is stopped.
+            answer, level = about(h, a.key).get("answer") or {}, gates.danger(h)
+            calm, critical = calm + 1 if level == 0 else 0, critical + 1 if level == 2 else 0
+            too_large = now / 2**30 > max(ram / 2, allowed)
+            if answer.get("at", 0) > paused:
+                allowed, limit, leans = answer["mem"], answer["mem"] * 2**30, True
+                go_on("session")
+            elif calm >= 5 and not too_large:
+                go_on("room")
+            elif critical * POLL >= CRITICAL_S:
+                halt(f"using {now / 2**30:.1f} GB of the {max(a.mem, allowed):g} GB it asked for, and the Mac stayed out of memory although the job was paused", 137)
+            elif time.time() - paused > choices.UNANSWERED_S:
+                halt(f"using {now / 2**30:.1f} GB of the {max(a.mem, allowed):g} GB it asked for, paused for that, and nobody said what to do with it", 137)
+            else:
+                continue
+            rested, paused, tight, critical = rested + time.time() - paused, None, 0, 0
         elif leans or now > min(limit, booked * 2**30 * 1.05):
-            over = max(0, now / 2**30 - a.mem)
+            over = max(0, now / 2**30 - max(a.mem, allowed))
             worst = rebook(h, now / 2**30, over)
             booked = max(booked, now / 2**30)
             level = gates.danger(h)
             tight, critical = tight + 1 if level else 0, critical + 1 if level == 2 else 0          # a moment is not enough for either
             level = 2 if critical >= 3 else 1 if tight >= 3 else 0
-            why = gates.too_much(now / 2**30, a.mem, ram, level, over >= worst, leans)
-            if why:
+            why = gates.too_much(now / 2**30, max(a.mem, allowed), ram, level, over >= worst, leans, allowed)
+            if why and not has_sim and pauses < PAUSES and not stop["why"]:         # a simulator runs apart from its job, and goes on
+                paused, pauses, critical, calm = pause(now / 2**30, why), pauses + 1, 0, 0
+            elif why:
                 halt(f"using {now / 2**30:.1f} GB of the {a.mem:g} GB it asked for, {why}", 137)
         if stop["why"] and time.time() - stop["at"] > GRACE:
             for pid in family(me):
@@ -1238,16 +1388,16 @@ def _guard(a):
                 except (ProcessLookupError, PermissionError):
                     pass
     try:
-        ran = time.time() - began
+        ran = time.time() - began - rested
         with h.locked():
-            keep(h, a.key, ended=time.time())
+            keep(h, a.key, ended=time.time(), paused=None)
             keep(h, a.key, ran=ran, peak=peak / 2**30, asked=a.mem)
             if code == 0 and not stop["why"]:           # one that failed says nothing about how long it takes
                 write_down("history.jsonl", {"at": int(began), "like": about(h, a.key).get("like", []), "ran": round(ran, 1),
                                              "peak": round(peak / 2**30, 2)})
     except OSError:
         pass
-    events.log("ended", key=a.key, on="mac", code=stop["code"] if stop["why"] else code, ran=round(time.time() - began, 1),
+    events.log("ended", key=a.key, on="mac", code=stop["code"] if stop["why"] else code, ran=round(time.time() - began - rested, 1), rested=round(rested) or None,
                peak=round(peak / 2**30, 2), sims=round(sims / 2**30, 2) or None, asked=a.mem, stopped=stop["why"])
     if stop["why"]:
         for pid in family(me):              # anything that outlived the shell
@@ -1398,7 +1548,18 @@ def main():
         s = sub.add_parser(name)
         s.add_argument("ids" if name == "wait" else "id", type=str if name == "wait" else int, **({"nargs": "+"} if name == "wait" else {}))
         s.add_argument("-n", "--lines", type=int, default=n, help="0 for all of it" if name == "log" else None)
+        if name == "wait":
+            s.add_argument("--to-the-end", action="store_true", help="do not end early when the job needs a decision")
         s.set_defaults(fn=fn)
+    s = sub.add_parser("start")
+    s.add_argument("id", type=int)
+    s.add_argument("--why", help="who needs it and by when, in one line")
+    s.set_defaults(fn=start)
+    s = sub.add_parser("continue")
+    s.add_argument("id", type=int)
+    s.add_argument("--mem", type=float, help="GB it may take from now on")
+    s.add_argument("--why", help="why it is worth it, in one line")
+    s.set_defaults(fn=go_on)
     s = sub.add_parser("cancel")
     s.add_argument("ids", type=int, nargs="+")
     s.set_defaults(fn=cancel)
