@@ -163,8 +163,7 @@ both.
   really free, counting only pages that are unused or can be read from disk again.
 - **CPU is not.** If the CPUs are not all busy, another job starts although the budget is used up,
   one at a time, so that each look sees what the last one did. After five minutes a job no longer
-  waits for CPUs at all, since work outside the queue does not wait either. On a cluster the number
-  of jobs you set is a firm limit.
+  waits for CPUs at all, since work outside the queue does not wait either.
 - **The reason names names.** A job that waits says for what: which job goes first, or whose memory is
   kept free. So a session can judge whether that is right, and move or start its job if it is not.
 - **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
@@ -293,7 +292,7 @@ Describe them in `~/Library/Application Support/mac-queue/machines.json`:
 | `busy` | A command to run there that prints a reason while the machine should be left alone |
 | `kind` | `slurm` for a cluster |
 | `partition`, `gpu_partition`, `sbatch` | For SLURM: where jobs go, and a list of extra `sbatch` options |
-| `jobs` | For SLURM: how many jobs macq may have there at once, 2 by default |
+| `jobs` | For SLURM: how many jobs macq may have there at once, if you want a limit of your own. Without it they all go to SLURM right away |
 
 Then send a job, with the files it needs and the results you want back:
 
@@ -303,8 +302,10 @@ macq submit --on pc --gpu --send images --bring masks -- 'uv run --with cellpose
 
 - The job goes on if the Mac sleeps or the connection drops; macq picks it up again.
 - From a git repository, `--send` leaves out ignored files. Results land in `macq-results`.
-- On a cluster SLURM decides what starts when. `macq queue` lists your other jobs there too, and asks
-  the cluster at most once a minute.
+- On a cluster SLURM decides what starts when. Your jobs go there at once, so that they gather waiting
+  time; if SLURM takes no more of yours for now, the rest follow when it does. For a sweep of many jobs
+  alike, a SLURM job array costs the cluster and your Mac less than as many macq jobs.
+- `macq queue` lists your other jobs there too. macq asks the cluster one question at a time.
 - A machine's folder for a job is deleted when the job succeeds or is cancelled, and after a week if
   it failed.
 

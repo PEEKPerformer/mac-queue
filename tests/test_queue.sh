@@ -106,8 +106,9 @@ machines)
   # A pretend PC and a pretend cluster: both are folders here, reached with a local shell instead of ssh.
   export HOME=$D/home PATH=$D/bin:$PATH; mkdir -p $D/{home,bin,proj/data}
   print '{"pc": {"host": "x", "via": "local", "dir": "~/pc", "cpu": 4, "mem": 8, "gpu": true, "busy": "cat '$D'/busy 2>/dev/null"},
-          "hpc": {"host": "x", "via": "local", "kind": "slurm", "dir": "~/hpc", "partition": "general", "jobs": 1}}' > $D/q/machines.json
+          "hpc": {"host": "x", "via": "local", "kind": "slurm", "dir": "~/hpc", "partition": "general", "gpu_partition": "gpus"}}' > $D/q/machines.json
   print '#!/bin/bash\nif [ "$1" = --test-only ]; then echo "sbatch: Job 1 to start at $(date -v+2H +%Y-%m-%dT%H:%M:%S) on x" >&2; exit; fi
+    if [ -e '$D'/full ]; then echo "sbatch: error: QOSMaxSubmitJobPerUserLimit" >&2; echo "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy" >&2; exit 1; fi
     id=$(( $(ls '$D'/slurm 2>/dev/null | wc -l) + 100 )); mkdir -p '$D'/slurm; f=${@: -1}; log=$(sed -n "s/^#SBATCH --output=//p" $f)
     ( sleep 1; bash $f > $log 2>&1; rm -f '$D'/slurm/$id.on ) > /dev/null 2>&1 & echo $! > '$D'/slurm/$id.on; echo "$id"' > $D/bin/sbatch
   print '#!/bin/bash\ncase "$*" in *--me*) echo "777_1|778|777|sweep|RUNNING|None|1:00|9:00|general"; echo "777_2|779|777|sweep|RUNNING|None|1:00|9:00|general";;
@@ -124,6 +125,11 @@ machines)
   ok "a failure there is a failure here" "$($MACQ wait $bad; echo code=$?)" "FAILED exit 4*oops*code=4"
   ok "a cluster job runs through SLURM" "$($MACQ wait $two)" "COMPLETED*as job 100*from the cluster"
   ok "the user's other cluster jobs show, grouped" "$($MACQ queue; sleep 3; $MACQ queue)" "hpc: asking*hpc:777 sweep x2  running, 9:00 left"
+  many=(); for i in 1 2 3 4; do many+=$(sub -n many$i --on hpc --gpu --mem 1 -- "until [ -e $D/enough ]; do sleep 0.2; done"); done
+  ok "all go to SLURM at once, also those for a GPU" "$(for i in {1..150}; do n=$(ls $D/slurm/*.on 2>/dev/null | wc -l); (( n >= 4 )) && break; sleep 0.2; done; print $n)" "*4"
+  touch $D/full; export MACQ_FULL_WAIT=1; next=$(sub -n next --on hpc --mem 1 -- 'echo it got in')
+  ok "one that SLURM does not take yet waits" "$(for i in {1..100}; do $MACQ queue | grep -q 'takes no more' && break; sleep 0.2; done; $MACQ queue | grep ' next ')" "on hpc: hpc takes no more of your jobs for now"
+  rm $D/full; touch $D/enough; ok "and goes when it does" "$($MACQ wait $next)" "COMPLETED*it got in"; $MACQ wait $many >/dev/null
   ok "macq can wait for one it did not send" "$($MACQ wait hpc:555; echo code=$?)" "555*old*COMPLETED*code=0"
   ok "running there shows here" "$($MACQ queue | grep ' long ')" "RUNNING*on pc"
   $MACQ cancel $long >/dev/null; sleep 6; ok "cancel reaches it" "$(pgrep -f 'sleep 7171' | wc -l)" "0"

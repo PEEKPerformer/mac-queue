@@ -111,6 +111,7 @@ import settings  # noqa: E402
 
 GROUP = "macq"
 MAX_WAIT = 7 * 86400
+FULL_S = float(os.environ.get("MACQ_FULL_WAIT") or 60)        # until a cluster that takes no more jobs is asked again
 LONGEST_POST = 3 * 86400
 GRACE = 10                 # seconds between asking a job to stop and killing it
 POLL = 2
@@ -128,7 +129,7 @@ def heavy(on=None):
         mod.ROOT, mod.CAP_CPU, mod.CAP_MEM = mod.ROOT / "machines" / on.name, on.cpu, on.mem
         mod.pressure, mod.free_gb, mod.compressed = lambda: 1, lambda: 1e6, lambda: 0
         mod.room_gb, mod.busy = lambda: 0, lambda: 1e6         # nobody looks at that machine from here, so its budget holds,
-        mod.BLIND_S = 10**9 if on.slurm else mod.PATIENCE_S      # the number of jobs on a cluster always, CPUs elsewhere for a while
+        mod.BLIND_S = 10**9 if on.slurm else mod.PATIENCE_S      # a limit its user set for a cluster always, CPUs elsewhere for a while
     return mod
 
 
@@ -1377,7 +1378,7 @@ def _run(a):
                           HEAVYQ_FREE="1000000", HEAVYQ_PRESSURE="1", HEAVYQ_COMPRESSED="0", HEAVYQ_ROOM="0.001", HEAVYQ_LOAD="1000000",
                           HEAVYQ_BLIND=str(heavy(on).BLIND_S))
         inner[1] = "_remote"
-        a.profile, a.cpu, a.mem = "ml" if known.get("gpu") else "light", 1 if on.slurm else a.cpu, 0.01 if on.slurm else a.mem
+        a.profile, a.cpu, a.mem = "ml" if known.get("gpu") and not on.slurm else "light", 1 if on.slurm else a.cpu, 0.01 if on.slurm else a.mem
         a.time = MAX_WAIT if on.slurm else a.time
     os.environ.pop("HEAVYQ_JOB", None)      # set if this was submitted from inside another job
     os.execv(HERE / "heavy", ["heavy", "run", "--name", str(known.get("name") or "another job")[:60], "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
@@ -1600,6 +1601,12 @@ def _remote(a):
     started(h, a.key, on.name)
     note_down = lambda **new: keep(h, a.key, **new)
 
+    def rest(seconds):
+        for _ in range(round(seconds)):
+            if stop or os.getppid() != parent:
+                break
+            time.sleep(1)
+
     def patiently(what, *args, **kw):
         """Tries again while the machine cannot be reached, so a closed lid or a lost network costs nothing but time."""
         told = False
@@ -1611,9 +1618,9 @@ def _remote(a):
                     raise
                 if not told:
                     print(f"macq: {e}; trying again", flush=True)
-                    note_down(there=f"no answer: {e}"[:120])
+                    note_down(there=str(e) if isinstance(e, machines.Full) else f"no answer: {e}"[:120])
                 told = True
-                time.sleep(15)
+                rest(FULL_S if isinstance(e, machines.Full) else 15)
 
     code, ran = 1, 0
     try:
@@ -1648,10 +1655,8 @@ def _remote(a):
                 print(f"macq: it stopped without finishing. {'SLURM says: ' + said if said else on.name + ' may have restarted.'}", flush=True)
                 break
             young = time.time() - began < 60
-            for _ in range((5 if young else 20) if not on.slurm else (10 if young else 30)):
-                if stop or os.getppid() != parent:
-                    break
-                time.sleep(1)
+            # All jobs on a cluster together ask it about every two seconds at most.
+            rest((5 if young else 20) if not on.slurm else max(10 if young else 30, 2 * sum(j["state"] == "run" for j in h.load())))
         if code == 0 and known.get("bring"):
             into = Path("macq-results") / f"{known['name']}-{a.key}".replace("/", "_")
             patiently(on.bring, a.key, known["bring"], into)

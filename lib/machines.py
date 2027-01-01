@@ -3,12 +3,14 @@
 They are described in machines.json beside the history; see the README. Nothing here runs unless that file exists.
 """
 import base64
+import fcntl
 import json
 import os
 import re
 import shlex
 import subprocess
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -33,14 +35,19 @@ class Unreachable(Exception):
     pass
 
 
+class Full(Unreachable):
+    """The cluster takes no more jobs from this user for now."""
+
+
 class Machine:
-    def __init__(self, name, host, kind="ssh", wsl=None, inbox=None, dir="~/.macq", cpu=4, mem=8, jobs=2, gpu=False,
+    def __init__(self, name, host, kind="ssh", wsl=None, inbox=None, dir="~/.macq", cpu=4, mem=8, jobs=None, gpu=False,
                  partition=None, gpu_partition=None, sbatch=(), busy=None, via=None, about=""):
         self.name, self.host, self.kind, self.wsl, self.dir, self.via, self.about = name, host, kind, wsl, dir, via, about
         self.inbox = inbox or [f"{dir}/inbox".replace("~/", ""), f"{dir}/inbox"]        # as scp sees it, as the shell there sees it
         self.slurm, self.gpu, self.busy_check = kind == "slurm", gpu or bool(gpu_partition), busy
+        self.has = None         # the job whose files are there already
         self.partition, self.gpu_partition, self.sbatch = partition, gpu_partition, list(sbatch)
-        self.cpu, self.mem = (jobs, 9999) if self.slurm else (cpu, mem)     # a cluster is counted in jobs, SLURM does the rest
+        self.cpu, self.mem = (jobs or 10**6, 9999) if self.slurm else (cpu, mem)     # SLURM shares a cluster; jobs is a limit its user may want on top
 
     # -- reaching it
 
@@ -50,11 +57,31 @@ class Machine:
         return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ControlMaster=auto",
                 "-o", "ControlPersist=180", "-o", f"ControlPath={sockets}/%C"]
 
+    @contextmanager
+    def _turn(self, what, most):
+        """One question and one copy at a time to a cluster, however many jobs are there: its login node is for everybody,
+        and some shut out who opens many connections at once. After `most` seconds it goes ahead, so nobody hangs on another."""
+        if not self.slurm:
+            yield
+            return
+        path = ROOT / "machines" / f"{self.name}-{what}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            until = time.time() + most
+            while time.time() < until:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+            yield
+
     def raw(self, command, timeout=60):
         """A command for the login shell there, whatever that is."""
         full = ["bash", "-c", command] if self.via == "local" else ["ssh", *self._ssh(), self.host, command]
         try:
-            r = subprocess.run(full, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, errors="replace")
+            with self._turn("long" if timeout > 60 else "ask", timeout):
+                r = subprocess.run(full, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, errors="replace")
         except subprocess.TimeoutExpired:
             raise Unreachable(f"{self.name} did not answer in {timeout}s")
         if r.returncode == 255 and self.via != "local":
@@ -79,7 +106,8 @@ class Machine:
             r = subprocess.run(["cp", *pair], capture_output=True, text=True)
         else:
             pair = [source, f"{self.host}:{target}"] if there else [f"{self.host}:{source}", target]
-            r = subprocess.run(["scp", "-q", *self._ssh(), *pair], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            with self._turn("long", 600):
+                r = subprocess.run(["scp", "-q", *self._ssh(), *pair], capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if r.returncode:
             raise Unreachable(f"copying to or from {self.name} failed: {r.stderr.strip()[-300:]}")
 
@@ -97,8 +125,9 @@ mkdir -p {self.dir}/{key}/work; cd {self.dir}/{key}; echo {blob}|base64 -d > cmd
         folder, *before = ready.stdout.strip().splitlines()
         if before:              # it did start, only the answer got lost on the way: never start it twice
             return before[0] if self.slurm else key
-        if bundle:
+        if bundle and self.has != key:
             self.copy(str(bundle), f"{self.inbox[0]}/{key}.tgz", True)
+            self.has = key
         unpack = f"tar xzf {self.inbox[1]}/{key}.tgz -C work && rm -f {self.inbox[1]}/{key}.tgz\n" if bundle else ""
         body = f"""cd {folder} || exit 1
 {unpack}cd work; began=$(date +%s)
@@ -112,6 +141,8 @@ code=$?; echo $(( $(date +%s) - began )) > ../ran; echo $code > ../exit.tmp; mv 
             head += [f"#SBATCH --partition={part}"] * bool(part) + ["#SBATCH --gres=gpu:1"] * gpu
             head += [f"#SBATCH {o}" for o in self.sbatch if not (gpu and o.startswith("--exclude"))]
             sent = self._write(folder, "job.sh", "\n".join(head) + "\n" + body.replace("{}", "")) or self.bash(f"cd {folder} && sbatch --parsable job.sh | cut -d ';' -f 1 > jobid.tmp && [ -s jobid.tmp ] && mv jobid.tmp jobid && cat jobid")
+            if sent.returncode and re.search(r"(Max|Grp)SubmitJob", sent.stderr):
+                raise Full(f"{self.name} takes no more of your jobs for now")
             if sent.returncode:
                 raise RuntimeError(f"sbatch refused it: {sent.stderr.strip()[-500:]}")
             return sent.stdout.strip()

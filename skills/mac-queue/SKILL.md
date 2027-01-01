@@ -78,7 +78,7 @@ macq submit -n masks --on NAME --gpu --cpu 4 --mem 8 --send images --send run.py
 - The job starts in an empty folder there. `--send` copies files or folders from the current folder, keeping their paths; ignored files are left out. `--bring` fetches results into `macq-results/NAME-…` here, never over your files.
 - Your tools and environment are not there. Install what you need in the command (`uv run --with …`), and try it with a tiny input before a long run.
 - It pays off for long work. For a quick build the copying costs more than it saves.
-- A cluster is shared with other people. Send only work that needs it, with an honest `--time`, and never many jobs at once. SLURM decides when it starts; your priority only orders your user's own jobs.
+- A cluster shares itself out: SLURM decides what starts when. Send everything that is ready at once, so that it gathers waiting time there, with an honest `--time`, since shorter jobs start sooner. For more than about 20 jobs alike use one SLURM job array (`sbatch --array` over ssh, then `macq wait NAME:12345`).
 - `macq wait NAME:12345` waits for a SLURM job that was not sent with macq. Use it instead of polling squeue yourself.
 
 ## When jobs hold off
