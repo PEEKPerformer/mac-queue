@@ -54,6 +54,12 @@ def name_of(path, argv):
     return app[1] if app else os.path.basename(path or argv[0])
 
 
+def is_queue(argv):
+    """The queue itself, or what it puts around a job. A job can wait for hours, and belongs to nobody's leftovers."""
+    head = [os.path.basename(word) for word in argv[:6]]
+    return head[:1] == ["pueued"] or any(a == "macq" and b in ("_run", "_guard", "_remote") or a == "heavy" and b == "run" for a, b in zip(head, head[1:]))
+
+
 def alive(every, known=()):
     """(processes that are a session, the ids of sessions that still run, as far as one can tell)."""
     ours = {pid for pid, (_, _, _, _, argv) in every.items() if argv and (os.path.basename(argv[0]) == "claude" or pid in known)}
@@ -92,8 +98,8 @@ def find(every, known=(), session_of=session_of, path_of=runaway.exe, folder_of=
             if any(p in ours for p in line[1:]) and (one := session_of(pid)):
                 ids.add(one)                    # a session that still runs something of its own is there
             continue
-        if any("_guard" in every[p][4][:5] or "_remote" in every[p][4][:5] for p in line):
-            continue                            # a job of the queue
+        if any(is_queue(every[p][4]) for p in line + below(pid)):
+            continue                            # a job of the queue, or what waits for one
         one = session_of(pid)
         if one and age >= GRACE_S and not is_app(path_of(pid)):
             left[pid] = one
@@ -191,13 +197,30 @@ def describe(one, talk=talks):
     return f"{one['pid']}  {one['name']}{where}: {one['gb']:.1f} GB, since {since}{at_work}{listens}"
 
 
+def listed(ones, talk=talks):
+    """A line for each, and one for many of a kind: a browser for every picture soon makes twenty."""
+    kinds = {}
+    for one in ones:
+        kinds.setdefault((one["name"], one["folder"], one["cpu"] >= 0.1), []).append(one)
+    lines = []
+    for (name, folder, busy), same in kinds.items():
+        if len(same) < MANY or busy:
+            lines += [describe(one, talk) for one in same]
+            continue
+        hours = sorted(one["hours"] for one in same)
+        age = f"{hours[0]:.0f} to {hours[-1]:.0f} h" if hours[-1] >= 1.5 else "about an hour" if hours[-1] >= 0.8 else "less than an hour"
+        where = f" in {folder.replace(str(Path.home()), '~')}" if folder not in ("", "/") else ""
+        lines.append(f"{len(same)} x {name}{where}: {sum(one['gb'] for one in same):.1f} GB together, since {age}, idle. PIDs {' '.join(str(one['pid']) for one in same)}")
+    return lines
+
+
 def message(mine, orphans):
     lines = ["From mac-queue, the user's plugin for sharing this Mac:"]
     if mine:
-        lines += ["These programs of yours are still running, and nothing of yours waits for them:", *("  " + describe(one) for one in mine)]
+        lines += ["These programs of yours are still running, and nothing of yours waits for them:", *("  " + line for line in listed(mine))]
     if orphans:
-        lines += ["An earlier session left these running in this project:", *("  " + describe(one) for one in orphans)]
-    lines += ["macq left --stop PID ends one you are done with. macq left --keep PID --why REASON keeps one that is meant to stay. "
+        lines += ["An earlier session left these running in this project:", *("  " + line for line in listed(orphans))]
+    lines += ["macq left --stop PID... ends what you are done with. macq left --keep PID --why REASON keeps one that is meant to stay. "
               "If you don't know what it is for, leave it and mention it to the user."]
     return "\n".join(lines)
 

@@ -307,12 +307,13 @@ left)
   pid() { $MACQ left --json | jq ".[] | select(.name == \"$1\").pid" }; server=$(pid server.py); hoard=$(pid hoard.py)
   ok "a session hears of it, also what an ended one left in its project" "$(agent t-me left --tell t-me)" "An earlier session left these*hoard.py*macq left --stop PID*mention it to the user"
   ok "once" "$(agent t-me left --tell t-me)" ""
+  rm $D/q/left-said.json; ok "or from the queue, where the session runs an old mod" "$(agent t-me queue | grep -A9 'From mac-queue'; echo "then:$(agent t-me queue | grep -c 'From mac-queue')")" "An earlier session left these*hoard.py*then:0"
   ok "another project does not" "$(cd /; $MACQ left --json | jq length; agent t-else left --tell t-else)" "2"
   ok "keeping it takes a reason, and is remembered" "$(agent t-me left --keep $server; agent t-me left --keep $server --why 'the user has the page open'; $MACQ left)" "say why*stays*kept: the user has the page open"
   (exec $py -c "import socket, time; s = socket.create_connection(('127.0.0.1', $port)); time.sleep(60)" >/dev/null 2>&1 &); sleep 1
   ok "one in use is not ended by mistake" "$(agent t-me left --stop $server)" "is in use: 1 connection to port $port*--anyway"
   ok "anything else is not touched" "$(agent t-me left --stop $$)" "nothing that a session left running"
-  ok "ended, it is gone, with what it held" "$(agent t-me left --stop $hoard; sleep 0.5; ps -p $hoard -o pid= | wc -l)" "has ended, 0.3 GB are free again*0"
+  ok "ended, it is gone, with what it held" "$(agent t-me left --stop $hoard 1; echo code=$?; sleep 0.5; ps -p $hoard -o pid= | wc -l)" "1 is nothing that*has ended, 0.3 GB are free again*code=1*0"
   agent t-me left --stop $server --anyway --why test >/dev/null
   ok "it is on record" "$(jq -c 'select(.e == "left") | .what' $D/q/events-*.jsonl | tr '\n' ' ')" '"told"*"kept"*"stopped"*"stopped"'
   pkill -f $D/hoard.py; pkill -f "'127.0.0.1', $port"; cd $HERE/.. ;;

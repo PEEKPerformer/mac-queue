@@ -93,12 +93,20 @@ class Left(unittest.TestCase):
                  5: (1, 3 * h, 30, G // 2, ["node", "/w/vite"]), 6: (5, 3 * h, 0, G // 4, ["esbuild"]),               # left, with what it started
                  7: (1, 60, 0, G, ["node", "/w/young"]), 8: (1, 5 * h, 0, G, ["/Applications/Excel.app/x"]),           # just now; an app of the person
                  9: (1, 9 * h, 0, 0, ["python3", "/x/macq", "_guard"]), 10: (9, 9 * h, 0, G, ["node", "/w/job.js"]),     # a job of the queue
+                 13: (1, 9 * h, 0, 0, ["/bin/pueued"]), 14: (13, 2 * h, 0, 0, ["/bin/sh", "-c", "macq _run --key x"]),        # a job that waits
+                 15: (14, 2 * h, 0, G, ["Python", "-I", "/x/bin/heavy", "run", "-p", "light"]),
                  11: (1, 9 * h, 0, G, ["postgres"]), 12: (1, 9 * h, 0, G, ["node", "/w/old"])}                         # nobody's; of a session long gone
-        ids = {4: "live", 5: "live", 6: "live", 7: "live", 8: "live", 10: "live", 12: "gone"}
+        ids = {4: "live", 5: "live", 6: "live", 7: "live", 8: "live", 10: "live", 12: "gone", 13: "live", 14: "live", 15: "live"}
         path = lambda pid: "/Applications/Excel.app/Contents/MacOS/x" if pid == 8 else "/opt/bin/node"
         with mock.patch.object(leftovers, "began", lambda pid: pid):
             found = {one["pid"]: one for one in leftovers.find(every, session_of=lambda pid: ids.get(pid, ""), path_of=path, folder_of=lambda pid: "/w/app")}
         self.assertEqual({pid: (one["name"], one["gb"], one["ended"]) for pid, one in found.items()}, {5: ("vite", 0.75, False), 12: ("old", 1.0, True)})
+
+    def test_many_of_a_kind_are_one_line(self):
+        one = lambda pid, **more: {"pid": pid, "name": "Browser", "folder": "/w/film", "gb": 2.0, "cpu": 0.0, "hours": pid, **more}
+        lines = leftovers.listed([one(2), one(5), one(20), one(7, name="server.py"), one(9, cpu=1.5)], talk=lambda pid: ([], 0))
+        self.assertEqual(lines[0], "3 x Browser in /w/film: 6.0 GB together, since 2 to 20 h, idle. PIDs 2 5 20")
+        self.assertEqual(len(lines), 3)
 
     def test_who_hears_of_it(self):
         one = lambda pid, session, gb, **more: {"pid": pid, "session": session, "ended": session == "gone", "gb": gb, "cpu": 0, "folder": "/w/app", **more}

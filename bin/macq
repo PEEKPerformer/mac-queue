@@ -30,7 +30,7 @@ __doc__ = """macq: a Slurm-style job queue for this Mac.
     macq health               whether all of it works; exits with 1 if not
     macq off | macq on        have every session stand aside at once, or join in again
     macq blocks               which commands the mod refused, and which were skipped past it
-    macq left [--stop PID | --keep PID --why REASON]   what sessions started and left running
+    macq left [--stop PID... | --keep PID --why REASON]   what sessions started and left running
     macq network [--metered | --unmetered]   whether the connection has a data plan, and how much of it is used
     macq post TEXT --for 2h [--project]     tell the other sessions something about this Mac, or this project, for a while
     macq board [--remove N]   what sessions have posted that still holds
@@ -475,7 +475,11 @@ def history():
 def queue(a):
     """Asking pueue takes seconds on a busy Mac, so while one session asks, the others get the answer before."""
     if not a.json:
-        return show(a)
+        show(a)
+        if (session := caller()["session"]) and not sys.stdout.isatty():
+            sys.stdout.flush()
+            tell_left(session, sys.stderr)          # the mod tells it too, but not in a session that still runs an old one
+        return
     machines.ROOT.mkdir(parents=True, exist_ok=True)
     with open(machines.ROOT / "looking", "w") as f:
         try:
@@ -1134,26 +1138,40 @@ def orphaned():
     return {"n": len(found), "gb": round(sum(one["gb"] for one in found), 1)}
 
 
+def tell_left(session, out=None):
+    """What a session has to hear about programs left running, once."""
+    book, here = leftovers.Book(events.ROOT), forecast.project(Path.cwd())[0]
+    mine, orphans = leftovers.for_session(book.all(), session, lambda folder: bool(folder) and folder != "/" and forecast.project(folder)[0] == here, heavy().pressure() >= 2)
+    if mine or orphans:
+        print(leftovers.message(mine, orphans), file=out)
+        for one in mine + orphans:
+            book.note(one, told=session)
+        events.log("left", what="told", session=session, mine=len(mine), orphans=len(orphans), gb=round(sum(one["gb"] for one in mine + orphans), 1))
+
+
 def left(a):
     """What sessions left running: all of it, or for --tell what this session has to hear, once."""
+    if a.tell:
+        return tell_left(a.tell)
+    if a.stop and len(a.stop) > 1:
+        codes = []
+        for pid in a.stop:
+            try:
+                left(argparse.Namespace(**{**vars(a), "stop": [pid]}))
+            except SystemExit as e:
+                print(e.code, file=sys.stderr)
+                codes.append(1)
+        return sys.exit(1) if codes else None
+    a.stop = a.stop[0] if a.stop else None
     book, by = leftovers.Book(events.ROOT), caller()
     found = book.all()
-    if a.tell:
-        here = forecast.project(Path.cwd())[0]
-        mine, orphans = leftovers.for_session(found, a.tell, lambda folder: bool(folder) and folder != "/" and forecast.project(folder)[0] == here, heavy().pressure() >= 2)
-        if mine or orphans:
-            print(leftovers.message(mine, orphans))
-            for one in mine + orphans:
-                book.note(one, told=a.tell)
-            events.log("left", what="told", session=a.tell, mine=len(mine), orphans=len(orphans), gb=round(sum(one["gb"] for one in mine + orphans), 1))
-        return
     if a.stop is None and a.keep is None:
         if a.json:
             return print(json.dumps(found))
         for one in found:
             whose = f"kept: {one['kept']}" if one.get("kept") else "its session has ended" if one["ended"] else f"its session still runs ({one['session'][:8]})"
             print(f"{leftovers.describe(one)}\n       {whose}")
-        return print("\nmacq left --stop PID ends one, macq left --keep PID --why REASON leaves it alone for good." if found else
+        return print("\nmacq left --stop PID... ends them, macq left --keep PID --why REASON leaves it alone for good." if found else
                      "No session has left anything running, as far as the look of once a minute can tell.")
     pid = a.stop if a.stop is not None else a.keep
     one = next((one for one in found if one["pid"] == pid), None)
@@ -1752,7 +1770,7 @@ def main():
     for name, fn in (("health", health), ("learned", learned), ("_check", _check), ("_event", _event), ("_sample", _sample)):
         sub.add_parser(name).set_defaults(fn=fn)
     s = sub.add_parser("left")
-    s.add_argument("--stop", type=int, metavar="PID")
+    s.add_argument("--stop", type=int, nargs="+", metavar="PID")
     s.add_argument("--keep", type=int, metavar="PID")
     s.add_argument("--anyway", action="store_true", help="also if something is connected to it")
     s.add_argument("--why", help="the reason, in one line")

@@ -115,7 +115,7 @@ macq submit -n upload --after 0 -- 'rsync out.mp4 server:'
 | `macq health` | Says whether everything works; exits with 1 if not |
 | `macq off`, `macq on` | Has every session stand aside at once, or join in again |
 | `macq post TEXT --for 2h` | Tells the other sessions something, for a while |
-| `macq left` | Lists what sessions started and left running; `--stop PID` or `--keep PID --why REASON` decides about one |
+| `macq left` | Lists what sessions started and left running; `--stop PID...` or `--keep PID --why REASON` decides about them |
 | `macq network` | Says whether the connection has a data plan and how much of it is used |
 | `macq board` | Lists what is posted; `--remove N` takes a post down |
 | `macq note TEXT` | Leaves a note about the queue itself, for whoever looks after it |
@@ -381,7 +381,7 @@ and only if it is worth a word: 0.3 GB together, a CPU at work, or three program
 
 Then the agent decides, since only it can find out what the program was for:
 
-- `macq left` lists them all. `macq left --stop PID` ends one, unless somebody is connected to it.
+- `macq left` lists them all. `macq left --stop PID...` ends them, unless somebody is connected.
 - `macq left --keep PID --why REASON` leaves it alone, and nobody is asked again.
 
 Nothing is ended by itself. Apps in your Applications folder are never listed, even if an agent opened them.
