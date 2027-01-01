@@ -127,7 +127,8 @@ def heavy(on=None):
     if on:
         mod.ROOT, mod.CAP_CPU, mod.CAP_MEM = mod.ROOT / "machines" / on.name, on.cpu, on.mem
         mod.pressure, mod.free_gb, mod.compressed = lambda: 1, lambda: 1e6, lambda: 0
-        mod.room_gb, mod.busy = lambda: 0, lambda: 1e6         # nobody looks at that machine from here, so its budget holds
+        mod.room_gb, mod.busy = lambda: 0, lambda: 1e6         # nobody looks at that machine from here, so its budget holds,
+        mod.BLIND_S = 10**9 if on.slurm else mod.PATIENCE_S      # the number of jobs on a cluster always, CPUs elsewhere for a while
     return mod
 
 
@@ -271,8 +272,8 @@ def submit(a):
     learned = None if on or "sim" in locks or forecast.is_elsewhere(command) else forecast.needs(history(), like)         # a simulator's memory is not the job's own
     book = min(learned, h.CAP_MEM) if learned else mem
     if on:
-        keep(h, key, on=on.name, gpu=a.gpu, bring=a.bring or [], bundle=str(bundle) if bundle else None, limit=limit, name=name)
-    keep(h, key, tonight=a.tonight, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
+        keep(h, key, on=on.name, gpu=a.gpu, bring=a.bring or [], bundle=str(bundle) if bundle else None, limit=limit)
+    keep(h, key, name=name, tonight=a.tonight, sent=time.time_ns(), priority=priority, why=one_line(a.why), sender=caller(),
          cpu=cpu, mem=book, asks=mem, locks=locks, like=like)
     if learned and abs(book - mem) >= 0.2:
         print(f"set aside {book:g} GB for it, going by what it used before; it is stopped only beyond {max(mem, book):g}")
@@ -1373,12 +1374,13 @@ def _run(a):
         if "HEAVYQ_DIR" in os.environ:
             os.environ["MACQ_ROOT"] = os.environ["HEAVYQ_DIR"]
         os.environ.update(MACQ_ON=on.name, HEAVYQ_DIR=str(heavy(on).ROOT), HEAVYQ_CPU=str(on.cpu), HEAVYQ_MEM=str(on.mem),
-                          HEAVYQ_FREE="1000000", HEAVYQ_PRESSURE="1", HEAVYQ_COMPRESSED="0", HEAVYQ_ROOM="0.001", HEAVYQ_LOAD="1000000")
+                          HEAVYQ_FREE="1000000", HEAVYQ_PRESSURE="1", HEAVYQ_COMPRESSED="0", HEAVYQ_ROOM="0.001", HEAVYQ_LOAD="1000000",
+                          HEAVYQ_BLIND=str(heavy(on).BLIND_S))
         inner[1] = "_remote"
         a.profile, a.cpu, a.mem = "ml" if known.get("gpu") else "light", 1 if on.slurm else a.cpu, 0.01 if on.slurm else a.mem
         a.time = MAX_WAIT if on.slurm else a.time
     os.environ.pop("HEAVYQ_JOB", None)      # set if this was submitted from inside another job
-    os.execv(HERE / "heavy", ["heavy", "run", "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
+    os.execv(HERE / "heavy", ["heavy", "run", "--name", str(known.get("name") or "another job")[:60], "-p", a.profile, "--cpu", str(a.cpu), "--mem", f"{a.mem:g}",
                               "--priority", str(known.get("priority", 50)), "--sent", str(known.get("sent", 0)), "--takes", str(max(0.1, takes[1]) if takes else 0), "--timeout", str(a.time), "--max-wait", str(MAX_WAIT), "--", *inner])
 
 

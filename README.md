@@ -163,7 +163,10 @@ both.
   really free, counting only pages that are unused or can be read from disk again.
 - **CPU is not.** If the CPUs are not all busy, another job starts although the budget is used up,
   one at a time, so that each look sees what the last one did. After five minutes a job no longer
-  waits for CPUs at all, since work outside the queue does not wait either.
+  waits for CPUs at all, since work outside the queue does not wait either. On a cluster the number
+  of jobs you set is a firm limit.
+- **The reason names names.** A job that waits says for what: which job goes first, or whose memory is
+  kept free. So a session can judge whether that is right, and move or start its job if it is not.
 - **What a job used counts more than what it asked for.** From its second run on, the queue sets aside
   the memory it took before. How much to spare it learns from its own misses on your Mac. What it asked for stays the limit its session is
   asked about.

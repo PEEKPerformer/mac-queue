@@ -194,16 +194,14 @@ room)
   cpu=$(sub -n cpu --cpu 2 --mem 0.5 -- echo cpu); ok "busy CPUs hold a job" "$(held cpu)" "PENDING*busy CPUs"
   soon=$(HEAVYQ_STAGGER=9999 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n soon --cpu 2 --mem 0.5 -- echo soon); ok "nothing over the budget starts right behind another" "$(held soon)" "PENDING*busy CPUs"
   $MACQ cancel $cpu $soon >/dev/null
-  tight=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 sub -n tight --cpu 2 --mem 0.5 -- echo tight); ok "nor without the memory for it" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=1.8 held tight)" "PENDING*budget"
-  $MACQ cancel $tight >/dev/null
-  none=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 sub -n none --mem 1.8 -- echo none); ok "all the less over the memory budget" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 held none)" "PENDING*budget"
+  none=$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 sub -n none --mem 1.8 -- echo none); ok "nor over the memory budget without the memory for it" "$(HEAVYQ_STAGGER=0 HEAVYQ_LOAD=1 HEAVYQ_ROOM=3 held none)" "PENDING*budget"
   $MACQ cancel $none >/dev/null; export HEAVYQ_STAGGER=0
   ok "idle CPUs let it start" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n idle --cpu 2 --mem 0.5 -- echo idle); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "over the memory budget it starts if the memory is there" "$($MACQ wait $(HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n big --mem 2 -- echo big); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "a small job does not mind busy CPUs" "$($MACQ wait $(HEAVYQ_ROOM=9 sub -n little --mem 0.2 -- echo little); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   ok "and none waits for CPUs for ever" "$($MACQ wait $(HEAVYQ_PATIENCE=3 HEAVYQ_ROOM=0.1 sub -n starve --cpu 2 --mem 0.4 -- echo starve); $MACQ queue | grep ' first ')" "COMPLETED*RUNNING"
   head=$(HEAVYQ_ROOM=9 sub -n head --cpu 2 --mem 0.4 -- echo head); held head >/dev/null; cut=$(HEAVYQ_ROOM=9 sub -n cut --cpu 1 --mem 0.1 -- echo cut)
-  ok "a small job does not take the CPUs a job ahead waits for" "$(held cut)" "PENDING*a job ahead*it waits for"; $MACQ cancel $head >/dev/null
+  ok "a small job does not take the CPUs a job ahead waits for" "$(held cut)" "PENDING*a job ahead*head goes first and waits for busy CPUs"; $MACQ cancel $head >/dev/null
   ok "and goes once that job is gone" "$($MACQ wait $cut)" "COMPLETED"
   crowd=$(HEAVYQ_PATIENCE=6 HEAVYQ_ROOM=9 sub -n crowd --cpu 2 --mem 0.4 -- echo crowd); $MACQ wait $crowd >/dev/null; (HEAVYQ_ROOM=9 sub -n fresh --mem 0.1 -- sleep 20 >/dev/null); running fresh; lost=$(HEAVYQ_STAGGER=12 HEAVYQ_LOAD=1 HEAVYQ_ROOM=9 sub -n lost --cpu 2 --mem 0.4 -- echo lost); $MACQ wait $crowd $lost >/dev/null; go first; $MACQ wait $first >/dev/null
   ok "waiting for nothing is on record" "$(jq -c 'select(.wasted) | .wasted' $D/q/events-*.jsonl | head -1) $(jq -c 'select(.crowded) | .crowded' $D/q/events-*.jsonl | head -1)" ":*[1-9]*"

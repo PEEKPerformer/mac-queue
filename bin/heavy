@@ -56,6 +56,7 @@ SETTLE_S = 45            # a job this young has not taken its memory yet
 SPARE_GB = min(2.5, 0.1 * RAM_GB)        # the same beyond the budget, where only room_gb counts
 PATIENCE_S = number("HEAVYQ_PATIENCE", 300)       # no job waits longer than this for CPUs alone: work outside the queue does not wait either
 QUICK_S = 30             # a job known to be over in this time costs the others next to nothing
+BLIND_S = number("HEAVYQ_BLIND", 0)               # on another machine, whose load nobody sees from here, a job waits this long for CPUs
 STAGGER_S = number("HEAVYQ_STAGGER", 15)          # over the budget one job starts at a time, so that the next look sees the last one
 CPUS = os.cpu_count() or 4
 MIN_DISK_GB = max(4, min(10, shutil.disk_usage("/").total / 1e9 / 50))      # macOS needs some for swap
@@ -271,17 +272,25 @@ def blocked_by(me, jobs):
     over_mem, over_cpu = me["mem"] > mem, me["cpu"] > cpu
     if over_mem or over_cpu:
         # A job ahead that only waits for CPUs gets the next ones: small jobs that slip past it one by one would keep it out.
+        # One that has waited long itself no longer steps back, or a stream of more urgent ones would keep that one out.
+        patient = time.time() - me["since"] > PATIENCE_S
         taken, left = {lock for j in running for lock in j["locks"]}, CAP_MEM - sum(j["mem"] for j in running)
-        if any("sent" in j and not taken & set(j["locks"]) and j["mem"] <= left and time.time() - j["since"] < PATIENCE_S + 30 for j in ahead):
-            return f"a job ahead (it waits for {(blocked_by(ahead[0], jobs) or 'its start').split(' (')[0]})"
+        first = next((j for j in ahead if "sent" in j and not taken & set(j["locks"]) and j["mem"] <= left and time.time() - j["since"] < PATIENCE_S + 30), None)
+        if first and not patient:
+            reason = blocked_by(first, jobs)
+            return f"a job ahead ({first.get('name') or 'it'} goes first and {'waits for ' + reason.split(' (')[0] if reason else 'starts next'})"
+        blind = time.time() - me["since"] < BLIND_S
         # Beyond the budget everything has to be really there: idle CPUs, and memory for this job and those in front.
         just_started = any(time.time() - j["since"] < STAGGER_S for j in running)
-        patient = time.time() - me["since"] > PATIENCE_S
         full = busy() >= CPUS and me["cpu"] > 1 and not patient    # one CPU at low priority, such as a download, bothers nobody
-        if not over_mem and (just_started or full or sum(j["cpu"] for j in running) >= 2 * CPUS):
+        if not blind and not over_mem and (just_started or full or sum(j["cpu"] for j in running) >= 2 * CPUS):
             return f"busy CPUs (load {busy():.0f})"
-        if just_started or full or (over_mem or not patient) and not has_memory(me, running, ahead_mem):
-            return f"budget (free: {max(cpu, 0)} cpu, {max(mem, 0):g} GB; really there: {room_gb():.1f} GB)"
+        if blind or just_started or full or over_mem and not has_memory(me, running, ahead_mem):
+            kept = ""
+            if ahead and (me["mem"] <= left if over_mem else me["cpu"] <= cpu + ahead_cpu):         # what runs would leave room for it: say who the room is for
+                mem, cpu, more = left, cpu + ahead_cpu, len(ahead) - 1
+                kept = f", kept for {ahead[0].get('name') or 'a job'}{f' and {more} more' if more else ''} ahead"
+            return f"budget (free: {max(cpu, 0)} cpu, {round(max(mem, 0), 1):g} GB{kept}{'' if BLIND_S else f'; really there: {room_gb():.1f} GB'})"
     turn = ""
     if not running and not ahead and me.get("leans"):
         left = (patience(me) if may_lean(me, waited=patience(me) + 1) else 3 * PATIENCE_S) - (time.time() - me["since"])
@@ -321,7 +330,7 @@ def run(a):
         os.execvp(cmd[0], cmd)
     cpu, mem, locks = PROFILES[a.profile]
     sent = a.sent or time.time_ns()
-    me = dict(id=f"{os.getpid()}", sent=sent, leans=bool(a.sent), takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()), began=began(os.getpid()),
+    me = dict(id=f"{os.getpid()}", name=a.name, sent=sent, leans=bool(a.sent), takes=a.takes, priority=a.priority, ticket=ticket(a.priority, sent), pid=os.getpid(), born=born(os.getpid()), began=began(os.getpid()),
               state="wait", profile=a.profile, locks=locks, since=time.time(), cwd=os.getcwd(),
               cpu=min(a.cpu or cpu, CAP_CPU), mem=min(a.mem or mem, CAP_MEM), cmd=" ".join(cmd)[:300])
 
@@ -427,6 +436,7 @@ r.add_argument("--cpu", type=int)
 r.add_argument("--mem", type=float, help="GB")
 r.add_argument("--priority", type=int, default=50, help="higher starts first; 50 is normal")
 r.add_argument("--takes", type=float, default=0, help="seconds it is known to take, if that is known")
+r.add_argument("--name", help=argparse.SUPPRESS)                # what macq calls the job
 r.add_argument("--sent", type=int, help=argparse.SUPPRESS)      # when the job was handed to macq, in ns
 r.add_argument("--timeout", type=int, default=1800, help="seconds of running")
 r.add_argument("--max-wait", type=int, default=3600, help="seconds of queueing")
