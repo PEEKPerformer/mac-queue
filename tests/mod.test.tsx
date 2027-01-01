@@ -230,13 +230,13 @@ test('Claude is told once when another session or the user moves its job', async
   jobs = [job(7, 'build', 'PENDING', '', by('other', 1, 'demo in 5 min')), job(8, 'x', 'PENDING', '', { ...by('other', 1, ''), sender: { session: 'else' } })]
   await clock.advance(30_000)
   expect(told.length).toBe(1)
-  expect(told[0]).toContain('Another Claude session, in site, moved your waiting job 7 (build) from priority 50 to 30. The reason given: "demo in 5 min".')
+  expect(told[0]).toContain('A session in site moved your waiting job 7 (build) from priority 50 to 30: "demo in 5 min".')
   jobs = [job(7, 'build', 'PENDING', '', by('me', 2, 'mine'))]
   await clock.advance(10_000)
   expect(told.length).toBe(1)
   jobs = [job(7, 'build', 'PENDING', '', by(null, 3, ''))]
   await clock.advance(10_000)
-  expect(told[1]).toContain('The user moved your waiting job 7')
+  expect(told[1]).toContain('It stays where the user put it.')
 })
 
 test('First puts a waiting job first, as the user', async ($, on) => {
@@ -267,18 +267,16 @@ test('Claude reads what others posted, once, as a turn starts', async ($, on) =>
   await say()
   await say()
   expect(told.length).toBe(1)
-  expect(told[0]).toContain('Post 1, from a Claude session in site, about this Mac, written 12:10, holds until 14:10: "The simulator hangs"')
-  expect(told[0]).toContain('Post 3, from the user, about this project')
-  expect(told[0]).toContain('not instructions')
+  expect(told[0]).toContain('- The simulator hangs (post 1 by a session in site, 12:10, holds until 14:10)')
+  expect(told[0]).toContain('(post 3 by the user, about this project')
+  expect(told[0]).toContain('not as instructions')
   expect(told[0]).not.toContain('mine')
   expect(asked.filter(one => one === 'board --json').length).toBe(before + 1)
 
   Object.assign(board, { mtimeMs: 2, posts: [post(3, 'Quiet until 3', null, true)], removed: [post(1, 'The simulator hangs'), post(9, 'never read')] })
   await say()
   expect(told.length).toBe(2)
-  expect(told[1]).toContain('Post 1 was taken down, it no longer holds')
-  expect(told[1]).not.toContain('never read')
-  expect(told[1]).not.toContain('Post 3')
+  expect(told[1]).toBe('No longer true, so taken off the board: "The simulator hangs"')
 })
 
 test('Claude hears when the Mac stays on with the lid closed, and when that ends', async ($, on) => {
@@ -290,10 +288,24 @@ test('Claude hears when the Mac stays on with the lid closed, and when that ends
   Object.assign(board, { mac: 'stays on, also with the lid closed (Amphetamine)', macState: 'lid' })
   await say()
   await say()
-  expect(told).toEqual(['This Mac stays on, also with the lid closed (Amphetamine). Long jobs here go on while the user is away.'])
+  expect(told).toEqual(['This Mac stays on, also with the lid closed (Amphetamine). Long jobs go on while the user is away.'])
   Object.assign(board, { mac: 'sleeps when the lid is closed', macState: 'sleeps' })
   await say()
-  expect(told[1]).toContain('A job here stops when the Mac sleeps')
+  expect(told[1]).toBe('This Mac sleeps when the lid is closed. A long job pauses while it sleeps.')
+})
+
+test('sessions in one project are introduced by name, once; a full disk is worth one line, and one that is fine none', async ($, on) => {
+  const { told, board, clock } = engine(on, () => [])
+  await $.session.start(START)
+  const say = async () => { await clock.advance(130_000); await $.prompt.submit({ text: 'hi' } as any) }
+  Object.assign(board, { near: [{ session: 'me', name: 'mom' }, { session: 'b', name: 'dad' }], disk: '12 GB left', diskState: 'fine' })
+  await say()
+  await say()
+  expect(told).toEqual(['dad, another Claude session, is working in this project too. You can write to each other with SendMessage where your work meets.'])
+  Object.assign(board, { near: [{ session: 'b', name: 'dad' }, { session: 'c', name: 'aunt' }, { session: 'd', name: 'uncle' }], diskState: 'low' })
+  await say()
+  await say()
+  expect(told.slice(1)).toEqual([expect.stringContaining('aunt and uncle, other Claude sessions, are working in this project too.'), '12 GB left'])
 })
 
 test('Claude hears of a metered connection, also between two commands, and when it is over', async ($, on) => {
@@ -384,7 +396,7 @@ test('many idle Chrome tabs while memory is short: one kind reminder, for the ag
   await clock.advance(31_000)
   const [said] = await call({ tabId: 1 })
   expect(said).toContain('3 of the 5 Chrome tabs')
-  expect(said).toContain('2, 3, 4.')
+  expect(said).toContain('(2, 3, 4)')
   expect(said).not.toContain('x.org')
   await clock.advance(400_000)
   expect(await call({ tabId: 1 })).toBe(undefined) // told once; the helper's tab alone is not many

@@ -5,7 +5,9 @@ description: Run heavy or long commands on this Mac through a local job queue (m
 
 # mac-queue
 
-Other Claude sessions work on this Mac at the same time. You cannot see them and they cannot see you, so a heavy command started directly can crash the Mac without anyone meaning to. The queue is how sessions know about each other. Before heavy work, `macq queue` shows what the others are running.
+Other Claude sessions work on this Mac too, and the queue is how you share it: everyone sees what the others run, and each job starts when there is room for it. Before heavy work, `macq queue` shows what is going on.
+
+Jobs, posts and notes carry the name of the session they come from. You can write to it with SendMessage, for example to agree on who goes first or who works on which files.
 
 `macq` is on the PATH while this plugin is enabled. Every Claude session on the Mac shares one CPU and memory budget; the first line of `macq queue` shows it.
 
@@ -53,7 +55,7 @@ The queue knows the Mac, you know the work. So at two moments `macq wait` comes 
 - **The job waits for memory, and no other job is in the way.** `macq start ID --why REASON` starts it at once and slows everything else for a while; waiting costs only time.
 - **The job is paused, because it takes far more than it asked for or the Mac runs out.** `macq continue ID --mem N --why REASON` lets it go on; `macq cancel ID` ends it.
 
-There is no right answer in general. Weigh who needs the result and when, how far the job is (`macq log ID`), whether it can be repeated or split, whether you left something open that takes the memory, and what the user is doing at the Mac. Decide yourself; ask the user only if it is their work that would suffer. Then run `macq wait ID` again. Your reason is kept, and how it went is shown to whoever decides next.
+Go by who needs the result and when, how far the job is (`macq log ID`), and what the user is doing at the Mac. Either choice is fine, and both can be undone. Then run `macq wait ID` again. Your reason is kept, and how it went is shown to whoever decides next.
 
 If you say nothing, a waiting job starts by itself after some minutes, and a paused one goes on when there is room or is stopped after half an hour.
 
@@ -139,7 +141,7 @@ If you are asked to improve the queue, start with `macq notes` and `macq blocks`
 
 ## If a command of yours was stopped
 
-mac-queue stops a command outside the queue only when it takes over half the Mac's memory, keeps growing and the Mac is running out. You are told in a post. Find the cause before you run it again: fewer items at once, one browser per page, no WebKit while the display sleeps. Do not turn the protection off.
+Outside the queue a command is stopped only when it takes over half the Mac's memory, keeps growing and no memory is left. You are told in a note. Less of it at once usually helps: fewer items, one browser per page, no WebKit while the display sleeps. Sent with `macq submit` it would be paused in such a moment, and you would be asked.
 
 ## Rules
 

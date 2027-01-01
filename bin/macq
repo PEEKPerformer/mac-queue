@@ -103,6 +103,7 @@ import forecast  # noqa: E402
 import gates  # noqa: E402
 import leftovers  # noqa: E402
 import machines  # noqa: E402
+import neighbors  # noqa: E402
 import network  # noqa: E402
 import runaway  # noqa: E402
 import service  # noqa: E402
@@ -313,6 +314,16 @@ def brief(r):
     return f"{name} (priority {r['priority']}{': ' + r['why'] if r['why'] else ''})"
 
 
+def named(rows):
+    """The same rows, with the names that the sessions which sent or moved the jobs go by."""
+    known = neighbors.names()
+    for row in rows:
+        row["sender"] = {**row["sender"], "name": known.get(row["sender"].get("session"))}
+        if row["moved"]:
+            row["moved"] = {**row["moved"], "by": {**row["moved"]["by"], "name": known.get(row["moved"]["by"].get("session"))}}
+    return rows
+
+
 def states():
     """A row for every macq job, plus jobs sent straight to heavy. Live ones first, in the order they will start."""
     h = heavy()
@@ -391,7 +402,7 @@ def states():
         r["held"] = (r["on"], r["key"]) in held
     for on, one in schedulers.items():
         foretell(one, [r for r in rows if r["on"] == on], paused, known_machines.get(on))
-    return h, ledger, paused, rows
+    return h, ledger, paused, named(rows)
 
 
 @contextmanager
@@ -514,7 +525,7 @@ def show(a):
         i = "-" if r["id"] is None else r["id"]
         print(f"{i:>4}  {r['name'][:24]:24}  {r['state']:9}  {span(r['sec']):>7}  {r['priority']:>3}  {r['detail']}{' · ' if r['when'] else ''}{r['when']}")
         if r in live and r["why"]:
-            print(f"{'':54}{r['sender'].get('from', '?')} says: {r['why']}")
+            print(f"{'':54}{r['sender'].get('name') or r['sender'].get('from', '?')} says: {r['why']}")
         if r in live and r["moved"]:
             m = r["moved"]
             print(f"{'':54}moved from {m['was']} by {'the user' if m['by']['user'] else m['by']['from']}{': ' + m['why'] if m['why'] else ''}")
@@ -944,11 +955,12 @@ def board(a):
             sys.exit("macq: the user posted this. Ask them before you take it down.")
         write_down("board.jsonl", {"remove": a.remove, "at": time.time(), "by": caller()})
         return print(f"post {a.remove} taken down; the sessions that read it are told")
-    net = network.state()
+    net, space, known = network.state(), gates.disk(), neighbors.names()
     if a.json:
-        slim = lambda posts: [{"n": p["n"], "at": clock(p["at"]), "until": clock(p["until"]), "text": p["text"], "by": p["by"],
+        slim = lambda posts: [{"n": p["n"], "at": clock(p["at"]), "until": clock(p["until"]), "text": p["text"], "by": {**p["by"], "name": known.get(p["by"].get("session"))},
                                "isProject": bool(p["project"])} for p in posts]
-        return print(json.dumps({"mac": gates.stays_on()[0], "macState": gates.stays_on()[1], "net": net["text"], "netState": net["word"], "posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
+        return print(json.dumps({"mac": gates.stays_on(battery=False)[0], "macState": gates.stays_on()[1], "disk": space["text"], "diskState": space["word"],
+                                 "near": neighbors.here(Path.cwd()), "net": net["text"], "netState": net["word"], "posts": slim(for_here(board_now())), "removed": slim(for_here(board_now(removed=True)))}))
     print(f"This Mac {gates.stays_on()[0]}." + (f"\n{net['short']}." if net["short"] else ""))
     print("\n".join(map(shown_post, for_here(board_now()))) or "Nothing is posted.")
 
@@ -1163,8 +1175,8 @@ def left(a):
 
 def ran_away(session, gb, what):
     """Tells the session whose command was stopped, by a post only it gets to read."""
-    text = (f"A command of this session was stopped at {gb:.1f} GB: its memory kept growing and the Mac was running out. The largest part was: {what}. "
-            "Find out why it grows before you run it again, or run less of it at once.")
+    text = (f"A command of this session was stopped at {gb:.1f} GB: it kept growing and the Mac had no memory left. The largest part was {what}. "
+            "Less of it at once usually helps. Sent with macq submit, it would be paused in such a moment and not stopped.")
     n = max((line.get("n", 0) for line in read_back("board.jsonl")), default=0) + 1
     write_down("board.jsonl", {"n": n, "at": time.time(), "until": time.time() + 3 * 3600, "text": text, "project": None, "to": session,
                                "by": {"user": False, "session": None, "from": "mac-queue itself"}})
@@ -1446,7 +1458,7 @@ def after_stop(peak, most, asked=0):
     if need <= most:
         return f"to send it again, ask for --mem {need}"
     rest = f" Only if it cannot be split, try --mem {most:g}." if peak < most else ""
-    return (f"a job gets {most:g} GB at most on this Mac, so asking for more is no way out. Split the work: fewer items or workers at once, "
+    return (f"a job gets {most:g} GB at most on this Mac, so more will not help. Split the work: fewer items or workers at once, "
             f"or parts as jobs of their own, one after another (--after ID), so that a stop does not cost what is already done.{others}{rest}")
 
 

@@ -96,7 +96,12 @@ board)
   ok "the queue shows the board" "$($MACQ queue)" "BOARD 1. until*simulator"
   ok "an agent leaves the user's post up" "$(agent s1 board --remove 3)" "the user posted this"
   ok "anyone can take down the rest" "$(agent s2 board --remove 1; $MACQ board --json | jq -r '"\(.posts | length) \(.removed[0].n)"')" "taken down*2 1"
-  ok "a number is never used again" "$(agent s1 post next --for 1h)" "post 5 is up" ;;
+  ok "a number is never used again" "$(agent s1 post next --for 1h)" "post 5 is up"
+  mkdir -p $D/names $D/one $D/two; git init -q $D/one; for n in "$$ a mom one interactive" "$$ b dad one interactive" "$$ c aunt two interactive" "$$ d bot one print" "999999 e gone one interactive"; do
+    w=(${=n}); print "{\"pid\": $w[1], \"sessionId\": \"$w[2]\", \"name\": \"$w[3]\", \"cwd\": \"$D/$w[4]\", \"kind\": \"$w[5]\"}" > $D/names/$w[2].json; done; print 'not json' > $D/names/x.json; export MACQ_SESSIONS=$D/names
+  ok "the sessions in a project are known by name" "$(cd $D/one; $MACQ board --json | jq -c '[.near[].name]')" '\["mom","dad"\]'
+  ok "a job and a post carry the name of who sent them" "$(cd $D/one; export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=a; $MACQ submit -n named --mem 0.1 --why x --priority 60 -- true >/dev/null; $MACQ post 'port 8080 is taken' --for 1h >/dev/null; $MACQ queue --json | jq -r '.jobs[-1].sender.name'; $MACQ board --json | jq -r '.posts[-1].by.name')" "mom*mom"
+  ok "a full disk is said, and only then" "$(for gb in 80 9 14 40; do rm -f $D/q/sampled; MACQ_DISK=$gb $MACQ _sample; MACQ_DISK=$gb $MACQ board --json | jq -r .diskState; done | tr '\n' ' ')" "fine low low fine" ;;
 machines)
   # A pretend PC and a pretend cluster: both are folders here, reached with a local shell instead of ssh.
   export HOME=$D/home PATH=$D/bin:$PATH; mkdir -p $D/{home,bin,proj/data}
@@ -212,13 +217,13 @@ room)
   ok "the second time it gets what it used" "$($MACQ submit -n eat --mem 2 -- $eat)" "set aside*GB for it*stopped only beyond 2"; $MACQ wait $($MACQ queue -a --json | jq "[.jobs[].id] | max") >/dev/null ;;
 pressure)
   export HEAVYQ_PRESSURE=2 HEAVYQ_ROOM=2; short() { until $MACQ queue | grep -q " $1 .*PENDING.*memory pressure"; do sleep 0.3; done; $MACQ queue | grep " $1 " }
-  large=$(HEAVYQ_ROOM=99 sub -n large --mem $(( $(sysctl -n hw.memsize) / 2.0**34 + 0.2 )) -- echo large); ok "a large job waits while memory is short" "$(short large)" "PENDING*memory pressure"
+  large=$(HEAVYQ_ROOM=99 HEAVYQ_PATIENCE=3000 sub -n large --mem $(( $(sysctl -n hw.memsize) / 2.0**34 + 0.2 )) -- echo large); ok "a large job waits while memory is short" "$(short large)" "PENDING*memory pressure"
   ok "a small one goes, also past it" "$($MACQ wait $(sub -n small --mem 0.2 -- echo small); $MACQ queue | grep ' large ')" "COMPLETED*PENDING*memory pressure"
   one=$(sub -n one --mem 0.2 -- "$(hold one)"); running one; two=$(sub -n two --mem 0.2 -- echo two)
   ok "one at a time" "$(short two)" "PENDING*memory pressure"; go one; ok "then the next" "$($MACQ wait $one $two)" "COMPLETED*COMPLETED"
   full=$(HEAVYQ_ROOM=0.5 sub -n full --mem 0.2 -- echo full); ok "not without the memory for it" "$(HEAVYQ_ROOM=0.5 short full)" "PENDING*memory pressure"
   worst=$(HEAVYQ_PRESSURE=4 sub -n worst --mem 0.1 -- echo worst); ok "nor when the Mac is about to run out" "$(HEAVYQ_PRESSURE=4 short worst)" "PENDING*memory pressure"
-  ok "it says when it starts all the same" "$(HEAVYQ_ROOM=99 $MACQ queue | grep ' large ')" "memory pressure*starts all the same in 1 min if nothing else runs"
+  ok "it says when it starts all the same" "$(HEAVYQ_ROOM=99 HEAVYQ_PATIENCE=3000 $MACQ queue | grep ' large ')" "memory pressure*starts all the same in * min if nothing else runs"
   $MACQ cancel $large $full $worst >/dev/null; ram=$(( $(sysctl -n hw.memsize) / 2.0**30 )) big=$(( $(sysctl -n hw.memsize) / 2.0**34 + 0.2 )); export HEAVYQ_PATIENCE=2 HEAVYQ_ROOM=0.1
   ok "after a while a large one starts all the same" "$($MACQ wait $(sub -n leans --mem $big -- 'echo ran${HEAVYQ_TIGHT}'))" "COMPLETED*ran"
   ok "and that is on record" "$(jq -c 'select(.e=="started") | .tight' $D/q/events-*.jsonl | tail -1)" "true"
@@ -232,7 +237,7 @@ choices)
   agent() { CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=$1 $MACQ "${@:2}" 2>&1 }
   from() { agent $1 submit "${@:2}" | sed -n 's/^job \([0-9]*\) submitted.*/\1/p' }
   a=$(from s1 -n big --mem $quarter -- echo ran); asked=$(agent s1 wait $a; echo code=$?)
-  ok "a job that waits for memory wakes its session" "$asked" "has NOT started yet*asked for*macOS calls*never ran here before*macq start $a --why*starts by itself in about*macq cancel $a*code=75"
+  ok "a job that waits for memory wakes its session" "$asked" "is still waiting for memory*asked for*GB are free*never ran here before*starts by itself in about*macq start $a --why*macq cancel $a*code=75"
   ok "once" "$(CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=s1 perl -e 'alarm 7; exec @ARGV' $MACQ wait $a 2>&1 | grep -c choices)" "0"
   ok "another session cannot decide for it" "$(agent s2 start $a --why 'in a hurry')" "another session sent job $a"
   ok "nor its own without a reason" "$(agent s1 start $a)" "say why"
@@ -240,7 +245,7 @@ choices)
   ok "a person at a terminal is not asked" "$(b=$(sub -n mine --mem $quarter -- echo mine); perl -e 'alarm 6; exec @ARGV' $MACQ wait $b 2>&1; $MACQ start $b; $MACQ wait $b)" "mine waits:*starts now*COMPLETED"
   export MACQ_RAM=1; hungry() { print "python3 -c 'import os,time; b=os.urandom(1<<20)*300; [time.sleep(0.2) for _ in iter(lambda: os.path.exists(\"$D/go-$1\"), True)]; print(\"done\")'" }
   c=$(from s1 -n hungry --mem 0.1 -- "$(hungry c)"); asked=$(agent s1 wait $c; echo code=$?)
-  ok "one that takes too much is paused, not stopped" "$asked" "is PAUSED, it has not ended*0.3 GB of the 0.1 GB it asked for*macq continue $c --mem N*macq cancel $c*code=75"
+  ok "one that takes too much is paused, not stopped" "$asked" "is paused, with its work so far kept*takes 0.3 GB and asked for 0.1*macq continue $c --mem N*macq cancel $c*code=75"
   ok "it stands still" "$($MACQ queue | grep hungry; ps -axo state=,command= | grep '[g]o-c' | cut -c1 | sort -u | tr -d '\n')" "RUNNING*paused at 0.3 GB, its session decides*T"
   ok "not less than it has, not more than the Mac" "$(agent s1 continue $c --mem 0.2 --why x; agent s1 continue $c --mem 9 --why x)" "takes 0.3 GB already*at most on this Mac"
   ok "and goes on when its session says so" "$(agent s1 continue $c --mem 0.5 --why 'nearly there'; go c; agent s1 wait $c)" "goes on, with up to 0.5*COMPLETED*done"
@@ -296,7 +301,7 @@ left)
   ok "what sessions left running is found, however it detached itself" "$all" "hoard.py in *app: 0.3 GB*idle*server.py in *app*listens on port $port, nobody is connected"
   ok "and nothing that is not from a session" "$(print $all | grep -c hoard.py)" "1"
   pid() { $MACQ left --json | jq ".[] | select(.name == \"$1\").pid" }; server=$(pid server.py); hoard=$(pid hoard.py)
-  ok "a session hears of it, also what an ended one left in its project" "$(agent t-me left --tell t-me)" "A session that has ended left these*You did not start*hoard.py*macq left --stop PID*ask the user"
+  ok "a session hears of it, also what an ended one left in its project" "$(agent t-me left --tell t-me)" "An earlier session left these*hoard.py*macq left --stop PID*mention it to the user"
   ok "once" "$(agent t-me left --tell t-me)" ""
   ok "another project does not" "$(cd /; $MACQ left --json | jq length; agent t-else left --tell t-else)" "2"
   ok "keeping it takes a reason, and is remembered" "$(agent t-me left --keep $server; agent t-me left --keep $server --why 'the user has the page open'; $MACQ left)" "say why*stays*kept: the user has the page open"
@@ -312,16 +317,16 @@ network)
   ok "an ordinary network is not worth a word" "$(look 'en0|home||5'; $MACQ network; $MACQ queue; ls $D/q/net-state 2>&1)" "counts as unlimited*No such file"
   look "en0|phone|a hotspot|$G"; export MACQ_NET="en0|phone|a hotspot|$G"
   ok "a hotspot is" "$($MACQ queue; cat $D/q/net-state)" "Metered connection*a hotspot*metered"
-  ok "without a plan it asks for it" "$($MACQ network)" "0.0 GB used since*nobody has said*macq config data"
+  ok "without a plan it asks for it" "$($MACQ network)" "0.0 GB used since*macq config data"
   ok "the plan is checked" "$($MACQ config data plenty 2>&1; $MACQ config data '8 gb from 15' --why 'my phone')" "GB a month, such as 8*data is 8 from 15 now"
   look "en0|phone|a hotspot|$((3 * G))"; look "en0|phone|a hotspot|$((G / 2))"
   ok "what goes through it is counted, also when the counter starts anew" "$($MACQ network)" "2.5 of 8 GB used since * 15*to go"
   look 'en0|home||900'; look "en0|home||$((90 * G))"; look "en0|phone|a hotspot|$((91 * G))"
   ok "what goes through others is not" "$($MACQ network)" "2.5 of 8 GB"
   look "en0|phone|a hotspot|$((95 * G))"
-  ok "a session hears when little is left" "$($MACQ board --json | jq -r '.netState, .net'; cat $D/q/net-state)" "metered-low*6.5 of 8 GB*Little is left*Be sparing*metered-low"
+  ok "a session hears when little is left" "$($MACQ board --json | jq -r '.netState, .net'; cat $D/q/net-state)" "metered-low*6.5 of 8 GB*better left for Wi-Fi*metered-low"
   look "en0|phone|a hotspot|$((97 * G))"; ok "and when nothing is" "$($MACQ board --json | jq -r '.netState, .net')" "metered-over*the plan is used up"
-  export MACQ_NET="en0|cafe||0"; look "$MACQ_NET"; ok "then that it is over" "$($MACQ board --json | jq -r '.netState, .net'; cat $D/q/net-state)" "free*is over*free"
+  export MACQ_NET="en0|cafe||0"; look "$MACQ_NET"; ok "then that it is over" "$($MACQ board --json | jq -r '.netState, .net'; cat $D/q/net-state)" "free*back on an ordinary connection*free"
   ok "one that macOS does not know can be named" "$($MACQ network --metered --why 'a travel router'; MACQ_NET='en0|home||0' $MACQ network; $MACQ network --forget)" "Metered connection*a travel router*counts as unlimited*counts as unlimited" ;;
 updates)
   make() { mkdir -p $D/cache/$1; cp -R $HERE/../{bin,lib,.claude-plugin} $D/cache/$1/; sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" $D/cache/$1/.claude-plugin/plugin.json; sed -i '' "s/Nothing is posted./Nothing is posted, says $1./" $D/cache/$1/bin/macq; }

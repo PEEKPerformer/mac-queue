@@ -192,17 +192,13 @@ def describe(one, talk=talks):
 
 
 def message(mine, orphans):
-    lines = ["From mac-queue, the plugin the user installed so that the Claude sessions on this Mac share it well:"]
+    lines = ["From mac-queue, the user's plugin for sharing this Mac:"]
     if mine:
-        lines += ["Commands of this session left these programs running. Nothing of yours waits for them any more:", *("  " + describe(one) for one in mine)]
+        lines += ["These programs of yours are still running, and nothing of yours waits for them:", *("  " + describe(one) for one in mine)]
     if orphans:
-        lines += ["A session that has ended left these running in this project. You did not start them, so find out what they are for before you decide:",
-                  *("  " + describe(one) for one in orphans)]
-    lines += ["Each is yours to decide about:",
-              "  - Done with it: macq left --stop PID. It ends the program and what that started.",
-              "  - It is meant to stay, such as a server the user works with: macq left --keep PID --why REASON. Then nobody is asked again.",
-              "  - Not sure: ask the user when it suits, or leave it. A proxy, a database or a sync tool may serve programs you do not see.",
-              "Then go on with your work."]
+        lines += ["An earlier session left these running in this project:", *("  " + describe(one) for one in orphans)]
+    lines += ["macq left --stop PID ends one you are done with. macq left --keep PID --why REASON keeps one that is meant to stay. "
+              "If you don't know what it is for, leave it and mention it to the user."]
     return "\n".join(lines)
 
 

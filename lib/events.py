@@ -171,6 +171,8 @@ def take_sample(running, level=None, tell=None):
         try:
             import network                      # it needs this module itself
             network.count()
+            os.environ["MACQ_LOOKS"] = "1"      # one look for all keeps what they go by
+            gates.disk()
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         if level and tell:

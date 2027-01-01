@@ -13,7 +13,7 @@ export type Job = {
   /** 0 to 100, or more when the user put it first */
   priority: number
   why: string
-  sender: { session?: string | null; from?: string }
+  sender: { session?: string | null; from?: string; name?: string | null }
   moved: Move | null
 }
 
@@ -29,7 +29,7 @@ export type Move = {
   was: number
   why: string
   at: number
-  by: { user: boolean; session: string | null; from: string }
+  by: { user: boolean; session: string | null; from: string; name?: string | null }
 }
 
 export type Queue = {
@@ -63,12 +63,12 @@ export type Post = {
   at: string
   until: string
   text: string
-  by: { user: boolean; session: string | null; from: string }
+  by: { user: boolean; session: string | null; from: string; name?: string | null }
   isProject: boolean
 }
 
 /** The posts Claude has read in this conversation; a new session id starts over. */
-export type Told = { session: string; posts: number[]; mac?: string; net?: string }
+export type Told = { session: string; posts: number[]; mac?: string; net?: string; disk?: string; near?: string[] }
 
 export type Log = { id: number; text: string }
 

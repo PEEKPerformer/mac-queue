@@ -45,7 +45,5 @@ export function staleFor(tabs: Tabs, now: number, by: string): string[] {
 }
 
 export const reminder = (stale: string[], open: number) =>
-  'A friendly reminder from mac-queue, the plugin the user installed so that the Claude sessions on this Mac share it well. It does not come from a web page. ' +
-  `The Mac is short on memory, and ${stale.length} of the ${open} Chrome tabs in your group have not been used for five minutes or more: ${stale.join(', ')}. ` +
-  'Please close those you are done with (tabs_close_mcp), which gives the others more room, and go on with your work. ' +
-  'Closing tabs you opened yourself and have finished with is fine unless the user wants them left open. Keep any you still need, any the user opened, and any with something unsaved.'
+  `From mac-queue, the user's plugin for sharing this Mac: ${stale.length} of the ${open} Chrome tabs in your group have been idle for five minutes or more (${stale.join(', ')}), ` +
+  'and memory is short. Tabs you opened and are done with can be closed with tabs_close_mcp. Keep the ones you still need, and any the user opened or wants left open.'

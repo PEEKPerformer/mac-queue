@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -84,18 +85,31 @@ def night(hour=None):
     return start <= hour < end if start < end else hour >= start or hour < end
 
 
-def stays_on():
-    """What is known about this Mac staying awake: (text, a word that changes only when it matters)."""
+def stays_on(battery=True):
+    """What is known about this Mac staying awake: (text, a word that changes only when it matters). The battery is for who looks it up."""
     power = os.environ.get("MACQ_PMSET") or _cached("power", 5, lambda: _out("/usr/bin/pmset", "-g") + _out("/usr/bin/pmset", "-g", "batt"))
     by = "Amphetamine" if "(Amphetamine)" in assertions() else "a sleep setting"
-    battery = re.search(r"(\d+)%; discharging", power)
+    battery = battery and re.search(r"(\d+)%; discharging", power)
     low = f", but it runs on battery, {battery[1]}% left" if battery else ""
-    mark = "-battery" if battery else ""
     if re.search(r"SleepDisabled\s+1", power):
-        return f"stays on, also with the lid closed ({by}){low}", "lid" + mark
+        return f"stays on, also with the lid closed ({by}){low}", "lid"
     if "(Amphetamine)" in assertions():
-        return f"stays on while the lid is open (Amphetamine){low}", "open" + mark
-    return f"sleeps when the lid is closed or nobody uses it{low}", "sleeps" + mark
+        return f"stays on while the lid is open (Amphetamine){low}", "open"
+    return f"sleeps when the lid is closed or nobody uses it{low}", "sleeps"
+
+
+def disk():
+    """{word, text}: whether the disk is filling up. Two limits, so that it does not go back and forth."""
+    import events
+    usage = shutil.disk_usage(Path.home())
+    free, least = float(os.environ.get("MACQ_DISK") or usage.free / 1e9), max(4, min(10, usage.total / 1e9 / 50))
+    path = events.FOLDER / "disk-low"
+    was_low = path.exists()
+    low = free < (3 if was_low else 2) * least
+    if low != was_low and os.environ.get("MACQ_LOOKS") == "1":
+        path.touch() if low else path.unlink(missing_ok=True)
+    return {"word": "low" if low else "fine", "text": f"The disk of this Mac has {free:.0f} GB left. If you have temporary files or old build output of your own that you are done with, "
+            "deleting them helps. Otherwise carry on."}
 
 
 def danger(h):

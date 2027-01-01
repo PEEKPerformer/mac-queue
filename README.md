@@ -356,6 +356,17 @@ It stops a command only if that takes more than half of the Mac's memory, is sti
 Mac is already short. The session is told what happened. Programs you started yourself are never
 touched. `macq config runaways off` turns this off.
 
+## What sessions get to hear
+
+Every note costs a session some attention, and a note that only worries it makes it timid. So each one says what
+is true and what can be done about it, once, and nothing is said about what is as usual. Next to the board, the
+jobs and what is described below, a session hears:
+
+- **Who else is here.** If another Claude works in the same project, it is introduced by name, so that the two can
+  write to each other. Jobs and posts carry the name of their session too.
+- **Whether the Mac stays on** with the lid closed, when that changes.
+- **When the disk fills up**, with the one thing it can do: delete files of its own that it is done with.
+
 ## What sessions leave running
 
 A test server, a browser or a daemon that a command detached goes on when nobody remembers it. Once a minute
@@ -439,6 +450,7 @@ apart from the heavy part of a refused one in `blocks.jsonl`.
 - `hooks/tabs.ts` keeps count of Chrome tabs.
 - `lib/leftovers.py` finds what sessions left running.
 - `lib/network.py` counts what goes through a metered connection.
+- `lib/neighbors.py` finds the other sessions by the names they go by.
 - `lib/runaway.py` stops commands that grow without end.
 - `lib/programs.py` learns what programs take, `lib/display.py` wakes the display, and `lib/service.py`
   runs pueue.

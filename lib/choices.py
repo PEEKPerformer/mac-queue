@@ -10,6 +10,7 @@ import time
 
 import events
 import gates
+import machines
 
 ASK_AFTER_S = float(os.environ.get("MACQ_ASK_AFTER", 20))        # memory often comes back in a moment
 WORTH_S = 60                    # what starts by itself sooner than this is not worth a question
@@ -28,9 +29,9 @@ def programs(sample):
 
 def mac(h):
     level = {1: "normal", 2: "high", 4: "critical"}.get(h.pressure(), "?")
-    open_now = programs(events.last_sample() or {})
-    return (f"macOS calls {h.free_gb():.1f} of {gates.ram_gb():.0f} GB free, memory pressure {level}, compressed memory at {h.compressed():.0%} of where macOS crashes."
-            + (f" The largest programs: {open_now}." if open_now else ""))
+    open_now, close = programs(events.last_sample() or {}), h.compressed()
+    return (f"{h.free_gb():.1f} of {gates.ram_gb():.0f} GB are free, memory pressure is {level}."
+            + (f" Compressed memory is at {close:.0%} of its limit." if close >= 0.5 else "") + (f" The largest programs: {open_now}." if open_now else ""))
 
 
 def uses(peaks):
@@ -70,27 +71,26 @@ def may_choose(h, job, jobs):
 def to_start(h, i, name, job, asked, peaks):
     minutes = max(1, round(starts_in(h, job) / 60))
     booked = f", booked with {job['mem']:g}" if abs(job["mem"] - asked) >= 0.2 else ""
-    facts = [f"It asked for {asked:g} GB{booked}, and that is not free. No job is running, so the open programs hold the memory.", mac(h), uses(peaks), went()]
+    facts = [f"It asked for {asked:g} GB{booked}. The open programs hold that memory now; no other job is running.", mac(h), uses(peaks), went()]
     return "\n".join([
-        f"job {i} {name} has NOT started yet. How to go on is yours to decide:", *(f"  {fact}" for fact in facts if fact), "Your choices:",
-        f"  - Start it now: macq start {i} --why REASON. macOS makes room by pushing aside what the open programs do not use, so everything gets slower for a while. "
-        "If it goes wrong, the job is paused and you are asked again.",
-        f"  - Wait: macq wait {i}, as before. Left alone it starts by itself in about {minutes} min, sooner if memory comes back.",
-        f"  - Make it smaller: macq cancel {i}, then send it with fewer items or workers, or in parts.",
-        "  - Make room: close Chrome tabs, simulators, servers or test browsers that you started and no longer need.",
-        f"  - Send it elsewhere, if there is another machine: macq where -- 'COMMAND'.",
-        "Judge by who needs the result and when, and by what the user is doing at this Mac."])
+        f"job {i} {name} is still waiting for memory. You can choose how it goes on:", *(f"  {fact}" for fact in facts if fact),
+        f"  - Wait: macq wait {i}. It starts by itself in about {minutes} min, or sooner when memory comes back.",
+        f"  - Start it now: macq start {i} --why REASON. macOS makes room, and everything is slower for a while. If memory gets tight, the job is paused and you are asked.",
+        f"  - Make it smaller: macq cancel {i}, then fewer items or workers, or parts.",
+        "  - Make room: close tabs, simulators or servers that you started and are done with.",
+        *(["  - Another machine: macq where -- 'COMMAND'"] if machines.every() else []),
+        "Go by who needs the result and when."])
 
 
 def in_trouble(h, i, name, paused, peaks, after):
     most = MOST * gates.ram_gb()
     left = max(1, round((UNANSWERED_S - (time.time() - paused["at"])) / 60))
     return "\n".join([
-        f"job {i} {name} is PAUSED, it has not ended. How to go on is yours to decide:",
-        f"  It takes {paused['gb']:.1f} GB of the {paused['asked']:g} GB it asked for, {paused['why']}. Pausing keeps it from taking more; its work so far is kept.",
-        f"  {mac(h)}", f"  {uses(peaks)}", "Your choices:",
-        f"  - Let it go on: macq continue {i} --mem N --why REASON, N being the most you now expect it to need, up to {most:.0f}.",
-        f"  - Wait: macq wait {i}, as before. It goes on by itself once the Mac has room again. If that does not happen, it is stopped in {left} min.",
+        f"job {i} {name} is paused, with its work so far kept. You can choose how it goes on:",
+        f"  It takes {paused['gb']:.1f} GB and asked for {paused['asked']:g}, {paused['why']}.",
+        f"  {mac(h)}", f"  {uses(peaks)}",
+        f"  - Let it go on: macq continue {i} --mem N --why REASON, with N for what it may need in the end, up to {most:.0f}.",
+        f"  - Wait: macq wait {i}. It goes on by itself when there is room. If there is none in {left} min, it is stopped.",
         f"  - Stop it: macq cancel {i}. Then {after}",
-        "  - Make room: close what you started and no longer need. That may be all it takes.",
-        "While it is paused, whatever talks to it may give up: servers, browsers, tests with a clock. So decide soon."])
+        "  - Make room: close what you started and are done with.",
+        "Servers, browsers or timed tests that talk to it may time out while it is paused."])

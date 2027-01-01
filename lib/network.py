@@ -120,18 +120,15 @@ def state():
     """{word, short, text}. The word changes only when a session should hear of it."""
     here, (most, day) = now(), plan()
     if not here or not here["why"]:
-        return {"word": "free", "short": "", "text": "The metered connection is over, so data costs nothing extra any more. What was put off for it can go ahead."}
+        return {"word": "free", "short": "", "text": "This Mac is back on an ordinary connection. What was put off can go ahead."}
     start, left = period(day)
     book = _read("data.json")
     used = book.get("bytes", 0) / 1e9 if book.get("since") == str(start) else 0
     share = used / most if most else 0
     since = f"{start:%b} {start.day}"
-    how_much = f"about {used:.1f} of {most:g} GB used since {since}, {left} day{'s' * (left != 1)} to go" if most else f"about {used:.1f} GB used since {since}, and nobody has said how large the plan is"
-    return {
-        "word": "metered" + ("-over" if share >= 1 else "-low" if share >= LOW else ""), "short": f"Metered connection ({here['why']}): {how_much}",
-        "text": f"This Mac is online through a metered connection ({here['why']}), so everything you download or upload comes out of the user's data plan: {how_much}, "
-                "as far as this Mac has counted." + (" By that count the plan is used up." if share >= 1 else " Little is left." if share >= LOW else "") +
-                " Be sparing without being asked: find out how large something is before you fetch it, and put off what can wait for another network, such as packages, "
-                "model weights, container images, updates, videos, large clones and pushes, and copies to other machines. Searching and reading pages is fine. "
-                "If the task needs something large now, tell the user how large and let them decide.",
-    }
+    how_much = f"about {used:.1f} of {most:g} GB used since {since}, {left} day{'s' * (left != 1)} to go" if most else f"about {used:.1f} GB used since {since}"
+    advice = ("By this Mac's count the plan is used up, so ask the user before anything large." if share >= 1 else
+              "Large downloads are better left for Wi-Fi; if the task needs one, tell the user its size." if share >= LOW else
+              "Ordinary downloads are fine. Something large, from about a hundred MB, can wait for Wi-Fi if the task allows, or ask the user.")
+    return {"word": "metered" + ("-over" if share >= 1 else "-low" if share >= LOW else ""), "short": f"Metered connection ({here['why']}): {how_much}",
+            "text": f"This Mac is on a metered connection ({here['why']}): {how_much}. {advice}"}
